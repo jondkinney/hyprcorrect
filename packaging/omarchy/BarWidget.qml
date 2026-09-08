@@ -33,17 +33,6 @@ BarWidget {
   function closeForPopoutSwitch() { close() }
   function toggle() { opened ? close() : open() }
 
-  function shortcutDisplay(canonical) {
-    var value = String(canonical || "").substring(0, 96)
-    if (value === "") return "Unbound"
-    var glyphs = {
-      "CTRL": "Ctrl", "SHIFT": "Shift", "ALT": "Alt", "SUPER": "Super",
-      "ENTER": "Enter", "ESC": "Esc", "TAB": "Tab", "SPACE": "Space",
-      "UP": "↑", "DOWN": "↓", "LEFT": "←", "RIGHT": "→"
-    }
-    return value.split("+").map(function(token) { return glyphs[token] || token }).join(" + ")
-  }
-
   visible: hyprcorrect.connected
   implicitWidth: button.implicitWidth
   implicitHeight: button.implicitHeight
@@ -189,31 +178,35 @@ BarWidget {
       Repeater {
         model: root.hotkeyRows
 
-        delegate: Row {
+        delegate: Item {
+          id: hotkeyRow
           required property var modelData
           width: content.width
-          spacing: Style.spacing.md
+          readonly property bool stacked: hotkeyLabel.implicitWidth + Style.spacing.md + shortcut.naturalWidth > width
+          implicitHeight: stacked ? hotkeyLabel.implicitHeight + Style.spacing.xs + shortcut.implicitHeight
+                                  : Math.max(hotkeyLabel.implicitHeight, shortcut.implicitHeight)
 
           Text {
-            width: parent.width * 0.42
-            text: modelData.label
+            id: hotkeyLabel
+            width: hotkeyRow.stacked ? hotkeyRow.width : hotkeyRow.width - shortcut.width - Style.spacing.md
+            y: hotkeyRow.stacked ? 0 : (hotkeyRow.height - height) / 2
+            text: hotkeyRow.modelData.label
             textFormat: Text.PlainText
             color: root.popupForeground
             opacity: 0.64
             font.family: Style.font.family
             font.pixelSize: Style.font.bodySmall
-            elide: Text.ElideRight
+            wrapMode: Text.WordWrap
           }
 
-          Text {
-            width: parent.width * 0.58 - parent.spacing
-            text: root.shortcutDisplay(modelData.value)
-            textFormat: Text.PlainText
-            color: root.popupForeground
-            font.family: Style.font.family
-            font.pixelSize: Style.font.bodySmall
-            horizontalAlignment: Text.AlignRight
-            elide: Text.ElideLeft
+          ShortcutKeycaps {
+            id: shortcut
+            width: Math.min(naturalWidth, hotkeyRow.width)
+            x: hotkeyRow.width - width
+            y: hotkeyRow.stacked ? hotkeyLabel.height + Style.spacing.xs : (hotkeyRow.height - height) / 2
+            chord: hotkeyRow.modelData.value
+            foreground: root.popupForeground
+            glyphSize: Style.space(17)
           }
         }
       }

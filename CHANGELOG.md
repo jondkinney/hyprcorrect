@@ -37,6 +37,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Show complete bar-menu shortcuts with the same modifier glyphs and Super logo
+  as Preferences; wrap longer chords instead of eliding their modifiers.
 - Persist Linux LLM credentials through Secret Service instead of the volatile
   kernel keyring. Migrate still-live keys, verify writes, and show read failures
   with a Retry control. Test persistence across a private keyring daemon restart.

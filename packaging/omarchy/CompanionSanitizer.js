@@ -13,6 +13,31 @@ function cleanProvider(value) {
     : "spellbook"
 }
 
+function shortcutTokens(value) {
+  // Match kanso's Preferences keycaps, bounding external text before work.
+  return cleanText(String(value || "").substring(0, 96), 96).split("+")
+    .map(function(token) { return token.trim().toUpperCase() })
+    .filter(function(token) { return token !== "" })
+}
+
+function isSuperToken(token) {
+  return ["SUPER", "META", "CMD", "COMMAND", "WIN", "WINDOWS", "MOD4"].indexOf(token) !== -1
+}
+
+function shortcutGlyph(token, omarchyAvailable) {
+  if (isSuperToken(token)) return omarchyAvailable ? "\ue900" : "⌘"
+  var glyphs = {
+    "CTRL": "⌃", "CONTROL": "⌃", "SHIFT": "⇧",
+    "ALT": "⌥", "OPTION": "⌥", "MOD1": "⌥",
+    "RETURN": "↵", "ENTER": "↵", "TAB": "⇥", "ESC": "⎋", "ESCAPE": "⎋",
+    "BACKSPACE": "⌫", "DELETE": "⌦", "DEL": "⌦", "SPACE": "␣",
+    "UP": "↑", "DOWN": "↓", "LEFT": "←", "RIGHT": "→",
+    "PRIOR": "PgUp", "PAGEUP": "PgUp", "NEXT": "PgDn", "PAGEDOWN": "PgDn",
+    "PLUS": "+", "MINUS": "-", "EQUAL": "=", "UNDERSCORE": "_"
+  }
+  return Object.prototype.hasOwnProperty.call(glyphs, token) ? glyphs[token] : token
+}
+
 function parseSnapshot(rawLine) {
   var line = String(rawLine || "")
   if (line.length === 0 || line.length > 8192)
