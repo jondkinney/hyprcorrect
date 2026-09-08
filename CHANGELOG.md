@@ -37,12 +37,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Refresh existing terminal bridge launchers so reviews use the installed build
+  after an upgrade. Select and validate the native executable for each operation,
+  keeping it fixed until completion; test upgrades through an existing bridge.
 - Align review cards with shared padding and measured glyph positions in both
   Vim and word-edit modes. Preserve leading quotes and real whitespace, keep
   smart-apostrophe contractions and combining marks together, and share wrap
   boundaries without adding alignment spaces to the replacement.
-- Show complete bar-menu shortcuts with the same modifier glyphs and Super logo
-  as Preferences; wrap longer chords instead of eliding their modifiers.
 - Persist Linux LLM credentials through Secret Service instead of the volatile
   kernel keyring. Migrate still-live keys, verify writes, and show read failures
   with a Retry control. Test persistence across a private keyring daemon restart.
@@ -56,6 +57,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   history-sequence guard; unsupported fields are left untouched.
 - Retain only modifier state and explicit shortcut recording on Linux, remove
   obsolete typing-delay controls, and rename the bar pause control accordingly.
+- Show complete bar-menu shortcuts with the same modifier glyphs and Super logo
+  as Preferences; wrap longer chords instead of eliding their modifiers.
 - Float and center Review/Escalate windows on Lua-configured Hyprland, restoring
   their placement rule before each popup opens, including after config reloads.
 - Route terminal Review and Escalate through the actual shell/agent draft,

@@ -40,6 +40,9 @@ pub enum InputCommand {
         #[arg(long)]
         json: bool,
     },
+    /// Refresh existing terminal bridge launchers for this installation.
+    #[cfg(target_os = "linux")]
+    Refresh,
     #[cfg(target_os = "linux")]
     #[command(hide = true)]
     AgentEditor { file: std::path::PathBuf },
@@ -115,6 +118,8 @@ pub fn run(command: InputCommand) {
         } => run_tui(profile.as_deref(), editor_key, auto, &command),
         #[cfg(target_os = "linux")]
         InputCommand::Profiles { json } => list_profiles(json),
+        #[cfg(target_os = "linux")]
+        InputCommand::Refresh => agent_bridge("refresh", &[]),
         #[cfg(target_os = "linux")]
         InputCommand::AgentEditor { file } => {
             agent_bridge("editor", &[file.to_string_lossy().into_owned()])
@@ -276,6 +281,22 @@ fn agent_bridge(mode: &str, args: &[String]) -> Result<(), String> {
     ))
 }
 
+#[cfg(target_os = "linux")]
+pub fn refresh_agent_editors() -> Result<(), String> {
+    let binary = std::env::current_exe().map_err(|e| e.to_string())?;
+    let output = hyprcorrect_core::bounded_process::output(
+        std::process::Command::new(binary).args(["input", "refresh"]),
+        Duration::from_secs(3),
+        2048,
+        2048,
+    )
+    .map_err(|e| format!("refresh terminal bridge launchers: {e}"))?;
+    if !output.status.success() {
+        return Err("could not refresh existing terminal bridge launchers".into());
+    }
+    Ok(())
+}
+
 fn setup(shell: Shell, install: bool) -> Result<(), String> {
     use hyprcorrect_core::shell_setup;
     let shell = match shell {
@@ -305,6 +326,8 @@ fn setup(shell: Shell, install: bool) -> Result<(), String> {
         );
     }
     if install {
+        #[cfg(target_os = "linux")]
+        refresh_agent_editors()?;
         println!(
             "Open a new {} terminal to use your desktop correction chords, or Ctrl+Alt+F (word) and Ctrl+Alt+G (sentence).",
             shell.name()

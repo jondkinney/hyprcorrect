@@ -322,6 +322,11 @@ fn run_daemon() {
         return;
     }
 
+    #[cfg(target_os = "linux")]
+    if let Err(error) = input_cli::refresh_agent_editors() {
+        eprintln!("hyprcorrect: {error}");
+    }
+
     let initial_config = Config::load().unwrap_or_else(|e| {
         eprintln!("hyprcorrect: could not load config ({e}) — using defaults");
         Config::default()

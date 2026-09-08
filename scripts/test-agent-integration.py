@@ -52,6 +52,112 @@ class Fixture(unittest.TestCase):
                 self.env.pop(key)
 
 
+class EditorUpgrades(Fixture):
+    def native(self, path, build):
+        path.write_text("#!/usr/bin/python3\nimport json,os,subprocess,sys\n"
+                        "if sys.argv[1:3]==['input','agent-editor'] and os.environ.get('WAIT_EDITOR'):\n"
+                        " print('ready',flush=True)\n sys.stdin.readline()\n"
+                        " sys.exit(subprocess.call([os.environ['HYPRCORRECT_AGENT_BINARY'],'input','agent-correct']))\n"
+                        f"print(json.dumps({{'build': {build!r}, 'args': sys.argv[1:]}}))\n")
+        path.chmod(0o700)
+
+    def session(self, binary):
+        with patch.dict(os.environ, self.env, clear=True):
+            session = AGENT.Session()
+            editor, fallback = session.editor_command(str(binary))
+        self.addCleanup(session.close)
+        return Path(editor), fallback
+
+    def invoke(self, editor, **env):
+        return subprocess.run([str(editor), "literal ' $(not-a-command) draft"],
+                              env=dict(self.env, **env), capture_output=True, timeout=4)
+
+    def test_existing_session_uses_each_installed_build_and_only_falls_back_when_removed(self):
+        binary = self.root / "it's a native binary"
+        self.native(binary, "old")
+        editor, fallback = self.session(binary)
+        self.assertEqual(json.loads(self.invoke(editor).stdout)["build"], "old")
+        replacement = self.root / "replacement"
+        self.native(replacement, "new")
+        replacement.replace(binary)
+        result = self.invoke(editor, HYPRCORRECT_AGENT_BINARY=fallback)
+        payload = json.loads(result.stdout)
+        self.assertEqual(payload["build"], "new")
+        self.assertEqual(payload["args"], ["input", "agent-editor", "--", "literal ' $(not-a-command) draft"])
+        binary.unlink()
+        self.assertEqual(json.loads(self.invoke(editor).stdout)["build"], "old")
+
+    def test_one_transaction_keeps_its_native_build_during_an_atomic_upgrade(self):
+        binary = self.root / "native"
+        self.native(binary, "old")
+        editor, _ = self.session(binary)
+        child = subprocess.Popen([str(editor), "draft"], env=dict(self.env, WAIT_EDITOR="1"),
+                                 stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        try:
+            self.assertTrue(select.select([child.stdout], [], [], 3)[0], "editor did not start")
+            self.assertEqual(child.stdout.readline(), b"ready\n")
+            replacement = self.root / "replacement"
+            self.native(replacement, "new")
+            replacement.replace(binary)
+            output, error = child.communicate(b"continue\n", timeout=4)
+            self.assertEqual(child.returncode, 0, error)
+            self.assertEqual(json.loads(output)["build"], "old")
+            self.assertEqual(json.loads(self.invoke(editor).stdout)["build"], "new")
+        finally:
+            if child.poll() is None:
+                child.kill()
+            child.communicate(timeout=3)
+
+    def test_unsafe_replacement_is_rejected_without_silently_using_an_older_build(self):
+        binary = self.root / "native"
+        self.native(binary, "old")
+        editor, _ = self.session(binary)
+        binary.unlink()
+        for kind in ("writable", "symlink", "fifo", "directory"):
+            with self.subTest(kind=kind):
+                if kind == "writable":
+                    self.native(binary, "unsafe")
+                    binary.chmod(0o722)
+                elif kind == "symlink":
+                    binary.symlink_to('/usr/bin/true')
+                elif kind == "fifo":
+                    os.mkfifo(binary, 0o700)
+                else:
+                    binary.mkdir(mode=0o700)
+                result = self.invoke(editor)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual(result.stdout, b"")
+                binary.rmdir() if kind == "directory" else binary.unlink()
+
+    def test_refresh_migrates_only_our_unchanged_private_scripts_for_this_install(self):
+        binary = self.root / "native"
+        self.native(binary, "old")
+        editor, fallback = self.session(binary)
+        legacy = f'#!/bin/sh\nexec {fallback} input agent-editor -- "$@"\n'.encode()
+        editor.write_bytes(legacy)
+        custom, _ = self.session(binary)
+        custom.write_bytes(legacy + b"# user customization\n")
+        linked, _ = self.session(binary)
+        linked.unlink()
+        linked.symlink_to(custom)
+        other_binary = self.root / "different-installation"
+        self.native(other_binary, "other")
+        other, other_fallback = self.session(other_binary)
+        other_legacy = f'#!/bin/sh\nexec {other_fallback} input agent-editor -- "$@"\n'.encode()
+        other.write_bytes(other_legacy)
+        replacement = self.root / "replacement"
+        self.native(replacement, "new")
+        replacement.replace(binary)
+        with patch.dict(os.environ, self.env, clear=True):
+            self.assertEqual(AGENT.refresh_editors(str(binary)), 1)
+            self.assertEqual(AGENT.refresh_editors(str(binary)), 0)
+            with patch.dict(os.environ, XDG_RUNTIME_DIR=str(self.root / "no-desktop-session")):
+                self.assertEqual(AGENT.refresh_editors(str(binary)), 0)
+        self.assertEqual(json.loads(self.invoke(editor).stdout)["build"], "new")
+        self.assertEqual(custom.read_bytes(), legacy + b"# user customization\n")
+        self.assertTrue(linked.is_symlink())
+        self.assertEqual(other.read_bytes(), other_legacy)
+
 
 class AgentTests(Fixture):
     def test_profile_wire_and_recovery_are_bounded_and_never_forward_submission(self):

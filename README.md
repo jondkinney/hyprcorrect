@@ -285,8 +285,11 @@ Cancel restores the original. Earlier sentences and text after the cursor are
 preserved. Ask LLM (or the desktop Escalate chord while the popup is focused)
 rechecks that same original sentence. Escalate can also open an LLM review
 directly from the prompt. Each terminal review keeps its state in memory and
-expires without applying after five minutes. Relaunch the agent after updating
-Hyprcorrect or changing its editor-key sequence.
+expires without applying after five minutes. Existing bridges pick up the
+installed native build for each new correction or review, keeping that build
+fixed until the operation finishes. Daemon startup and the installer migrate
+older managed bridge launchers; `hyprcorrect input refresh` does this explicitly.
+Changes to a TUI profile's editor-key sequence still require relaunching the agent.
 
 The apps commonly put the caret at the **end of the draft** after reloading it.
 Codex and Crush also trim whitespace during their own editor reload. These app behaviors

@@ -177,7 +177,10 @@ validated and descriptor-pinned before launch; the helper uses the absolute
 native executable and system Python with isolated imports. Each session exposes
 its descriptor-pinned editor script as a single `/proc/.../editor` pathname,
 avoiding app differences in parsing `$EDITOR` arguments and spaces. The native
-binary remains descriptor-pinned until the session exits.
+executable is validated and descriptor-pinned for each correction or review,
+so later operations pick up an installed update while an open transaction keeps
+its original build. Daemon startup and shell installation refresh recognized
+private launchers from older builds; `input refresh` also does this explicitly.
 The compositor handoff targets a validated window address using separate
 key down/up operations (`hl.dsp.send_key_state` on Lua configurations, the
 legacy dispatcher on hyprlang). The Lua release is scheduled in the compositor

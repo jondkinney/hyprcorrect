@@ -154,7 +154,15 @@ The bridge places a random invisible marker at the live caret, waits briefly
 for the paste to settle, then sends the configured editor keys inside the
 child's PTY. The temporary editor is one executable `/proc/.../editor` path,
 so applications that split `$EDITOR` on spaces or treat it as a filename both
-work. Its pathname and native executable stay pinned for the session.
+work. Its pathname stays pinned for the session. Each invocation validates and
+opens the installed native executable, then holds that exact build until the
+review/correction completes. The next invocation can use an updated build;
+an open transaction cannot switch versions halfway through. If the installation
+is removed, the original session executable remains available as a fallback.
+An unsafe replacement is rejected rather than silently using an older build.
+Daemon startup, shell installation, or `hyprcorrect input refresh` migrates
+recognized private launchers from older versions without restarting the TUIs.
+Launchers for other installations and customized scripts are left alone.
 The original editor still opens when the user invokes the app's editor shortcut
 normally.
 

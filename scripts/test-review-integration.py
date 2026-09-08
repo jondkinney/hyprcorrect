@@ -12,6 +12,7 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import shutil
 import threading
 import time
 import unittest
@@ -70,7 +71,8 @@ class LocalLlm(http.server.BaseHTTPRequestHandler):
         text = request["messages"][-1]["content"]
         self.server.requests.append(text)
         time.sleep(.15)
-        answer = json.dumps({"corrected": text.replace("teh", "that"), "alternatives": []})
+        correct = getattr(self.server, "correct_text", lambda text: text.replace("teh", "that"))
+        answer = json.dumps({"corrected": correct(text), "alternatives": []})
         response = json.dumps({"choices": [{"message": {"content": answer}}]}).encode()
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
@@ -203,6 +205,61 @@ class ReviewIntegration(AGENTS.Fixture):
         key(address, "w")
         key(address, "Return")
         self.finish(child, b"12\0First. next. tail\0")
+
+    def test_existing_bridge_launches_current_native_review_after_an_upgrade(self):
+        config = self.root / "hyprcorrect/config.toml"
+        config.write_text(config.read_text().replace("review_starts_in_vim=false", "review_starts_in_vim=true"))
+        original, corrected = "But what'did jew do?", "But what'd Jew do?"
+        self.server.correct_text = lambda _: corrected
+        draft = self.root / "draft"
+        draft.write_text(original + AGENTS.MARKER + " suffix")
+        draft.chmod(0o600)
+        # This peer owns only the synthetic draft. An explicitly supplied live
+        # launcher can be checked without contacting its real TUI session.
+        with AGENTS.patch.dict(os.environ, self.env, clear=True):
+            session = AGENTS.AGENT.Session()
+            self.addCleanup(session.close)
+            installed = self.root / "native"
+            shutil.copy2(BINARY, installed)
+            editor, fallback = session.editor_command(str(installed))
+            Path(editor).write_text(f'#!/bin/sh\nexec {fallback} input agent-editor -- "$@"\n')
+            replacement = self.root / "replacement"
+            shutil.copy2(BINARY, replacement)
+            replacement.replace(installed)
+            self.assertEqual(AGENTS.AGENT.refresh_editors(str(installed)), 1)
+        external = os.environ.get("HYPRCORRECT_TEST_EDITOR")
+        if external:
+            self.assertRegex(external, r"^/proc/[1-9][0-9]*/fd/[0-9]+/editor$")
+            editor, expected = external, BINARY
+        else:
+            expected = installed
+        env = dict(self.env, HYPRCORRECT_AGENT_SOCKET=session.endpoint,
+                   HYPRCORRECT_AGENT_SECRET=session.secret, HYPRCORRECT_AGENT_BINARY=fallback)
+        child = subprocess.Popen([editor, str(draft)], env=env, cwd=self.root,
+                                 stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        self.addCleanup(self.stop, child)
+        session.listener.settimeout(4)
+        conn, _ = session.listener.accept()
+        with conn:
+            conn.settimeout(5)
+            self.assertEqual(AGENTS.AGENT.receive(conn), {"hello": session.secret})
+            AGENTS.AGENT.packet(conn, {"token": AGENTS.TOKEN, "boundary": "review-llm"})
+            address = popup(self.root)
+            window = next(w for w in json.loads(hypr("clients", "-j")) if w["address"] == address)
+            self.assertTrue(os.path.samefile(f'/proc/{window["pid"]}/exe', expected),
+                            "an existing bridge launched an older native review")
+            for _ in range(30):
+                if self.server.requests:
+                    break
+                time.sleep(.1)
+            self.assertEqual(self.server.requests, [original])
+            time.sleep(.6)
+            key(address, "Return")
+            response = AGENTS.AGENT.receive(conn)
+            self.assertEqual(response, {"clean": True, "error": False})
+        _, error = child.communicate(timeout=5)
+        self.assertEqual(child.returncode, 0, error.decode()[-1500:])
+        self.assertEqual(draft.read_text(), corrected + " suffix")
 
     def test_escalate_open_review_uses_original_range(self):
         child, address = self.start()
