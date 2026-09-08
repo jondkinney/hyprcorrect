@@ -37,6 +37,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Keep the Fcitx D-Bus helper within its memory limit on larger machines by
+  sharing the async-io runtime with the tray instead of starting a CPU-sized
+  Tokio worker pool. Exercise the protocol with a large worker-count setting.
 - Refresh existing terminal bridge launchers so reviews use the installed build
   after an upgrade. Select and validate the native executable for each operation,
   keeping it fixed until completion; test upgrades through an existing bridge.

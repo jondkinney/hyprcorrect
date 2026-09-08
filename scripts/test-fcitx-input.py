@@ -123,6 +123,9 @@ def main():
     with tempfile.TemporaryDirectory(prefix="hyprcorrect-fcitx-test-") as directory:
         env = dict(os.environ, XDG_CONFIG_HOME=directory, XDG_DATA_HOME=directory,
                    XDG_STATE_HOME=directory, XDG_RUNTIME_DIR=directory,
+                   # Model a large host: accidental Tokio feature unification
+                   # must not start a CPU-sized pool inside the bounded helper.
+                   TOKIO_WORKER_THREADS="64",
                    FCITX_ADDON_DIRS=f"{BUILD}:/usr/lib/fcitx5:/usr/lib/x86_64-linux-gnu/fcitx5",
                    FCITX_DATA_DIRS=f"{BUILD}:/usr/share/fcitx5")
         bus = subprocess.Popen(["/usr/bin/dbus-daemon", "--session", "--nofork", "--print-address=1"],

@@ -106,6 +106,9 @@ with a two-minute maximum wait for review. The helper has a 512 MiB address-spac
 limit for third-party D-Bus allocations, limits traversal to 4096 retained nodes,
 2048 children per node and 32 levels (also a 1.2-second traversal deadline),
 and limits text reads to 8192 characters.
+The tray and input clients share zbus's async-io backend. Enabling Tokio through
+either dependency would start a CPU-sized worker pool in the input child and can
+exhaust its address-space limit before connecting to D-Bus on larger machines.
 The daemon kills/reaps abandoned helpers. Pipe output is explicitly flushed;
 stdout contains only bounded frames and stderr is discarded by the daemon.
 
