@@ -21,6 +21,7 @@ depends=(
 )
 optdepends=(
     'gnome-keyring: persistent LLM credential storage (or another Secret Service provider)'
+    'polkit: authenticate explicit Docker actions when the system socket is restricted'
     'wl-clipboard: enables the clipboard / selection fallback when the keystroke buffer is empty'
 )
 provides=("$_pkgname=$pkgver")

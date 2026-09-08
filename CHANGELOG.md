@@ -9,6 +9,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Recognize restricted local Docker sockets and authenticate explicit
+  LanguageTool actions through polkit. Passive status checks never prompt;
+  Install / Start reuses an existing managed container.
 - Persist Linux LLM credentials through Secret Service instead of the volatile
   kernel keyring. Migrate still-live keys, verify writes, and show read failures
   with a Retry control. Test persistence across a private keyring daemon restart.

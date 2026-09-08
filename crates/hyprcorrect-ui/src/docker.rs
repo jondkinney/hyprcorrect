@@ -57,7 +57,11 @@ pub enum LanguageToolStatus {
     /// the UI offers Stop / Remove. False means the URL is served by
     /// something we don't manage (another container, native install,
     /// remote host) and we leave it alone.
-    Reachable { managed_container_running: bool },
+    Reachable {
+        managed_container_running: bool,
+        /// The local system socket requires authentication for lifecycle actions.
+        docker_auth_required: bool,
+    },
     /// URL doesn't answer. Drives the Install / Start UI.
     Unreachable(DockerState),
 }
@@ -69,6 +73,8 @@ pub enum LanguageToolStatus {
 pub enum DockerState {
     /// `docker` binary is not on PATH — user needs to install it.
     NotInstalled,
+    /// The local system socket requires an explicit polkit authorization.
+    AuthenticationRequired,
     /// docker present but the daemon isn't responding (e.g. socket
     /// permission denied, daemon stopped). Surface the raw error so
     /// the user has a hint.
@@ -209,10 +215,12 @@ pub fn spawn_status_probe(url: String) -> StatusHandle {
 
 fn probe_status_blocking(url: &str) -> ProbeResult {
     let status = if probe_url(url) {
-        let managed_container_running =
-            matches!(check_docker_state(), DockerState::ContainerRunning);
+        let docker = check_docker_state();
+        let managed_container_running = matches!(docker, DockerState::ContainerRunning);
         LanguageToolStatus::Reachable {
             managed_container_running,
+            docker_auth_required: matches!(docker, DockerState::AuthenticationRequired)
+                && local_server_url(url),
         }
     } else {
         LanguageToolStatus::Unreachable(check_docker_state())
@@ -302,6 +310,9 @@ fn check_docker_state() -> DockerState {
         Err(e) => return DockerState::DockerUnavailable(e.to_string()),
     };
     if !probe.status.success() {
+        if local_socket_denied(&probe.stderr) {
+            return DockerState::AuthenticationRequired;
+        }
         let stderr = String::from_utf8_lossy(&probe.stderr);
         let msg = stderr.lines().next().unwrap_or("").trim().to_string();
         let msg = if msg.is_empty() {
@@ -394,6 +405,23 @@ fn find_container_by_image(image: &str) -> Option<ForeignContainer> {
 pub fn install(host_port: u16, ngram_dir: Option<&str>) -> OpHandle {
     let ngram = ngram_dir.map(str::to_string);
     spawn_op(OpKind::Install, move |progress| {
+        // When the socket needs authorization, passive probes cannot tell
+        // absent from stopped. Inspect on this explicit action before pulling
+        // or creating anything; an existing container is started, never replaced.
+        let existing = run_docker_action(&[
+            "container",
+            "inspect",
+            "--format",
+            "{{.State.Status}}",
+            CONTAINER,
+        ])
+        .map_err(|e| format!("could not inspect LanguageTool: {e}"))?;
+        if existing.status.success() {
+            return run_command("docker", &["start", CONTAINER]);
+        }
+        if !container_missing(&existing.stderr) {
+            return command_result(&existing);
+        }
         // Phase 1: pull the image with live download progress. `docker run`
         // would pull implicitly, but then there's no progress to surface, so
         // we pull explicitly first and parse its per-layer output.
@@ -422,8 +450,10 @@ fn pull_image(progress: &Arc<Mutex<OpProgress>>) -> OpResult {
     }
 
     *progress.lock().unwrap() = OpProgress::Pulling { done: 0, total: 0 };
-    let mut child = Command::new("docker")
-        .args(["pull", IMAGE])
+    let needs_auth = run_bounded_command("docker", &["version", "--format", "{{.Server.Version}}"])
+        .is_ok_and(|out| !out.status.success() && local_socket_denied(&out.stderr));
+    let mut command = docker_action_command(&["pull", IMAGE], needs_auth, DOCKER_PULL_TIMEOUT)?;
+    let mut child = command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -601,7 +631,7 @@ fn run_install(host_port: u16, ngram_dir: Option<&str>) -> OpResult {
 pub fn enable_ngrams(host_port: u16, ngram_dir: &str) -> OpHandle {
     let dir = ngram_dir.to_string();
     spawn_op(OpKind::EnableNgrams, move |_progress| {
-        let _ = run_command("docker", &["rm", "-f", CONTAINER]); // ignore "no such container"
+        remove_for_recreate()?;
         run_install(host_port, Some(&dir))
     })
 }
@@ -611,7 +641,7 @@ pub fn enable_ngrams(host_port: u16, ngram_dir: &str) -> OpHandle {
 /// `data_dir` is the app's download folder (`config::ngram_data_dir`).
 pub fn remove_ngrams(host_port: u16, data_dir: PathBuf) -> OpHandle {
     spawn_op(OpKind::RemoveNgrams, move |_progress| {
-        let _ = run_command("docker", &["rm", "-f", CONTAINER]); // ignore "no such container"
+        remove_for_recreate()?;
         let recreate = run_install(host_port, None);
         // Delete the data even if the recreate failed — the user asked to
         // remove it; surface the recreate error if there was one.
@@ -619,6 +649,18 @@ pub fn remove_ngrams(host_port: u16, data_dir: PathBuf) -> OpHandle {
         recreate?;
         deleted.map_err(|e| format!("deleting {}: {e}", data_dir.display()))
     })
+}
+
+fn remove_for_recreate() -> OpResult {
+    let output = run_docker_action(&["rm", "-f", CONTAINER])
+        .map_err(|e| format!("could not remove LanguageTool for recreation: {e}"))?;
+    if container_missing(&output.stderr) {
+        Ok(())
+    } else {
+        // In particular, cancelling authentication must stop the operation
+        // before another prompt or deletion of the downloaded data folder.
+        command_result(&output)
+    }
 }
 
 /// Start an existing stopped container.
@@ -674,10 +716,24 @@ where
 }
 
 fn run_command(program: &str, args: &[&str]) -> OpResult {
-    let output = run_bounded_command(program, args)
-        .map_err(|e| format!("failed to run `{program}` safely: {e}"))?;
+    let output = if program == "docker" {
+        run_docker_action(args)
+    } else {
+        run_bounded_command(program, args)
+    }
+    .map_err(|e| format!("failed to run `{program}` safely: {e}"))?;
+    command_result(&output)
+}
+
+fn command_result(output: &hyprcorrect_core::bounded_process::Output) -> OpResult {
     if output.status.success() {
         return Ok(());
+    }
+    if matches!(output.status.code(), Some(126 | 127)) {
+        return Err(
+            "Docker authentication was cancelled or unavailable. Retry the action to authenticate."
+                .into(),
+        );
     }
     let stderr = String::from_utf8_lossy(&output.stderr);
     let msg = stderr
@@ -688,6 +744,88 @@ fn run_command(program: &str, args: &[&str]) -> OpResult {
         .unwrap_or("docker command failed")
         .to_string();
     Err(msg)
+}
+
+/// Passive probes never call this function. Only an explicit lifecycle action
+/// may retry the local system socket with administrator authentication.
+fn run_docker_action(args: &[&str]) -> std::io::Result<hyprcorrect_core::bounded_process::Output> {
+    let output = run_bounded_command("docker", args)?;
+    if output.status.success() || !local_socket_denied(&output.stderr) {
+        return Ok(output);
+    }
+    let mut command =
+        docker_action_command(args, true, DOCKER_COMMAND_TIMEOUT).map_err(std::io::Error::other)?;
+    hyprcorrect_core::bounded_process::output(
+        &mut command,
+        DOCKER_COMMAND_TIMEOUT + Duration::from_secs(120),
+        DOCKER_OUTPUT_LIMIT,
+        DOCKER_OUTPUT_LIMIT,
+    )
+}
+
+fn docker_action_command(
+    args: &[&str],
+    authenticate: bool,
+    deadline: Duration,
+) -> Result<Command, String> {
+    let mut command = if authenticate {
+        #[cfg(target_os = "linux")]
+        {
+            // Root runs only distro-owned executables, with a fixed local
+            // socket and separate argv. A root-side timeout remains effective
+            // even after pkexec changes UID and the GUI cannot signal it.
+            let mut command = Command::new("/usr/bin/pkexec");
+            command
+                .args([
+                    "--disable-internal-agent",
+                    "/usr/bin/timeout",
+                    "--kill-after=5",
+                ])
+                .arg(deadline.as_secs().to_string())
+                .args(["/usr/bin/docker", "--host", "unix:///var/run/docker.sock"]);
+            command
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = deadline;
+            return Err(
+                "Docker socket access requires administrator setup on this platform".into(),
+            );
+        }
+    } else {
+        Command::new("docker")
+    };
+    command.args(args).stdin(Stdio::null());
+    Ok(command)
+}
+
+fn local_socket_denied(stderr: &[u8]) -> bool {
+    let text = String::from_utf8_lossy(stderr).to_ascii_lowercase();
+    text.contains("permission denied")
+        && text
+            .split(|c: char| c.is_whitespace() || c == '\"' || c == '\'')
+            .any(|word| {
+                matches!(
+                    word.trim_end_matches([':', ',', '.']),
+                    "unix:///var/run/docker.sock" | "unix:///run/docker.sock"
+                )
+            })
+}
+
+fn container_missing(stderr: &[u8]) -> bool {
+    let text = String::from_utf8_lossy(stderr).to_ascii_lowercase();
+    text.contains("no such container") || text.contains("no such object")
+}
+
+fn local_server_url(url: &str) -> bool {
+    let Some((scheme, rest)) = url.trim().split_once("://") else {
+        return false;
+    };
+    matches!(scheme, "http" | "https")
+        && ["localhost:", "127.0.0.1:", "[::1]:"]
+            .iter()
+            .any(|host| rest.starts_with(host))
+        && host_port_from_url(url).is_some()
 }
 
 /// Run a short Docker query/action with independently bounded pipes and a
@@ -732,6 +870,52 @@ pub fn host_port_from_url(url: &str) -> Option<u16> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn authentication_applies_only_to_denied_local_system_socket() {
+        assert!(local_socket_denied(b"permission denied while trying to connect to the docker API at unix:///var/run/docker.sock"));
+        for error in [
+            "Cannot connect to the Docker daemon at unix:///var/run/docker.sock. Is the docker daemon running?",
+            "permission denied at unix:///run/user/1000/docker.sock",
+            "permission denied at unix:///var/run/docker.sock.attacker",
+            "permission denied while opening ~/.docker/config.json",
+            "permission denied at tcp://remote.example:2376",
+        ] {
+            assert!(!local_socket_denied(error.as_bytes()), "{error}");
+        }
+        assert!(container_missing(
+            b"Error: No such container: hyprcorrect-languagetool"
+        ));
+        assert!(!container_missing(b"Authentication cancelled"));
+        assert!(local_server_url("http://localhost:8081"));
+        assert!(!local_server_url("http://localhost.attacker:8081"));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn authenticated_actions_pin_root_program_socket_deadline_and_argv() {
+        let cmd =
+            docker_action_command(&["start", CONTAINER], true, Duration::from_secs(60)).unwrap();
+        assert_eq!(cmd.get_program(), "/usr/bin/pkexec");
+        assert_eq!(
+            cmd.get_args().collect::<Vec<_>>(),
+            [
+                "--disable-internal-agent",
+                "/usr/bin/timeout",
+                "--kill-after=5",
+                "60",
+                "/usr/bin/docker",
+                "--host",
+                "unix:///var/run/docker.sock",
+                "start",
+                CONTAINER
+            ]
+        );
+        let direct =
+            docker_action_command(&["start", CONTAINER], false, Duration::from_secs(60)).unwrap();
+        assert_eq!(direct.get_program(), "docker");
+        assert_eq!(direct.get_args().count(), 2);
+    }
 
     #[test]
     fn parses_port_from_typical_urls() {

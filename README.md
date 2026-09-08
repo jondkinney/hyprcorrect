@@ -182,6 +182,14 @@ unlocked. Preferences reports failed reads beside the key field and offers
 Keys remain outside `config.toml`. Existing keys from older Linux builds are
 migrated from the kernel keyring when still available; those lost on reboot
 must be entered again. Keyless custom endpoints remain usable without a keychain.
+For local LanguageTool, Docker status checks never request authentication.
+On Omarchy installations with a restricted Docker socket, **Install / Start
+(authenticate)** asks through the system authentication dialog. Start, Stop,
+Remove and n-gram changes use the same explicit authorization path. An existing
+Hyprcorrect container is started instead of replaced during Install / Start.
+These actions use the local system socket and do not change Docker group
+membership. Normal accessible Docker contexts keep their existing behavior.
+
 - **Hotkeys** — record a chord for each action by clicking the chip
   and pressing the combo (Esc cancels). The daemon temporarily
   releases its bind during capture so the chord you're recording

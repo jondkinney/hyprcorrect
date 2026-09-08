@@ -1403,6 +1403,7 @@ impl PrefsApp {
             status,
             Some(LanguageToolStatus::Reachable {
                 managed_container_running: true,
+                ..
             })
         ) {
             field_label_with_info(
@@ -1452,10 +1453,17 @@ impl PrefsApp {
             match status {
                 LanguageToolStatus::Reachable {
                     managed_container_running,
+                    docker_auth_required,
                 } => {
                     ui.colored_label(kanso::palette::OK, format!("Reachable at {url}"));
                     ui.add_space(8.0);
-                    if managed_container_running {
+                    if managed_container_running || docker_auth_required {
+                        if docker_auth_required {
+                            caption(
+                                ui,
+                                "Managing the Hyprcorrect container requires administrator authentication.",
+                            );
+                        }
                         // This is our container — give the user the same
                         // Stop / Remove controls they had before.
                         ui.horizontal(|ui| {
@@ -1700,6 +1708,10 @@ impl PrefsApp {
         }
 
         let (status_text, status_color) = match state {
+            DockerState::AuthenticationRequired => (
+                "Docker requires administrator authentication. Use Install / Start below to authorize LanguageTool setup.".into(),
+                kanso::palette::WARN,
+            ),
             DockerState::NotInstalled => (
                 format!(
                     "Nothing answers at {url}, and Docker isn't installed — \
@@ -1744,6 +1756,17 @@ impl PrefsApp {
         ui.add_space(8.0);
 
         ui.horizontal(|ui| match state {
+            DockerState::AuthenticationRequired => {
+                let port = docker::host_port_from_url(url);
+                if ui.add_enabled(!op_in_flight && port.is_some(), egui::Button::new("Install / Start (authenticate)"))
+                    .on_hover_text("Requests administrator authentication to inspect and start Hyprcorrect's LanguageTool container, or install it if missing.")
+                    .clicked()
+                    && let Some(port) = port
+                {
+                    self.docker_op = Some(docker::install(port, self.config.providers.languagetool.ngram_dir.as_deref()));
+                    self.ok("Authorize Docker in the system authentication dialog.");
+                }
+            }
             DockerState::NotInstalled => {
                 let _ = ui
                     .add_enabled(false, egui::Button::new("Install with Docker"))
