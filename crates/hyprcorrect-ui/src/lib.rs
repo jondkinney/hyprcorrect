@@ -16,6 +16,7 @@ pub mod icon;
 mod ngrams;
 mod prefs;
 mod review;
+mod review_layout;
 mod vimedit;
 mod worddiff;
 

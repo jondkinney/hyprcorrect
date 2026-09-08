@@ -9,6 +9,7 @@
 //! by their order and renders the rest as labels.
 
 use std::collections::HashSet;
+use unicode_segmentation::UnicodeSegmentation;
 
 /// One ordered piece of the *corrected* sentence.
 ///
@@ -131,8 +132,8 @@ pub fn changed_word_ranges(text: &str, other: &str) -> Vec<(usize, usize)> {
 /// gets a column to itself (a blank gap on the other row).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AlignLayout {
-    /// Display width (char count) of each column — the wider of the two
-    /// words occupying it (a one-sided column uses just its word).
+    /// Estimated column width in characters, used only for initial window
+    /// sizing. The review renderer measures actual glyph advances separately.
     pub col_widths: Vec<usize>,
     /// Column index of each original word, in order.
     pub orig_cols: Vec<usize>,
@@ -232,8 +233,8 @@ pub fn split_separator(sep: &str) -> (&str, &str) {
     sep.split_at(end)
 }
 
-/// Each word's display extent (char count) in order: the word plus any
-/// punctuation bound to it via [`split_separator`].
+/// Initial window-size estimate per word: character count plus any trailing
+/// punctuation. Rendering uses measured glyph positions instead.
 fn word_extents(s: &str) -> Vec<usize> {
     let toks = split_tokens(s);
     let mut out = Vec::new();
@@ -269,7 +270,7 @@ pub fn word_byte_ranges(s: &str) -> Vec<(usize, usize)> {
         .collect()
 }
 
-/// The whitespace/punctuation-delimited words of `s`, in order.
+/// The Unicode words of `s`, in order.
 pub fn word_list(s: &str) -> Vec<String> {
     word_spans(s)
         .into_iter()
@@ -291,23 +292,9 @@ pub fn split_tokens(s: &str) -> Vec<(bool, String)> {
 
 /// Each word in `s` paired with its `[start, end)` byte range.
 fn word_spans(s: &str) -> Vec<(&str, usize, usize)> {
-    let mut out = Vec::new();
-    let mut start = 0usize;
-    let mut in_word = false;
-    for (i, c) in s.char_indices() {
-        let w = is_word_char(c);
-        if w && !in_word {
-            start = i;
-            in_word = true;
-        } else if !w && in_word {
-            out.push((&s[start..i], start, i));
-            in_word = false;
-        }
-    }
-    if in_word {
-        out.push((&s[start..], start, s.len()));
-    }
-    out
+    s.unicode_word_indices()
+        .map(|(start, word)| (word, start, start + word.len()))
+        .collect()
 }
 
 /// Append `text` to the trailing [`Static`](Segment::Static) if there
@@ -337,48 +324,23 @@ impl Tok {
     }
 }
 
-/// Split into maximal runs of word-chars vs non-word-chars, preserving
-/// every character so the pieces re-join losslessly.
+/// Use Unicode word boundaries so straight/curly contractions and combining
+/// marks stay with their word, while leading quotes remain visible separators.
+/// Preserve every byte, including punctuation, whitespace and emoji.
 fn tokenize(s: &str) -> Vec<Tok> {
     let mut out = Vec::new();
-    let mut cur = String::new();
-    let mut cur_is_word: Option<bool> = None;
-    for c in s.chars() {
-        let is_word = is_word_char(c);
-        match cur_is_word {
-            Some(prev) if prev == is_word => cur.push(c),
-            Some(prev) => {
-                out.push(finish(prev, std::mem::take(&mut cur)));
-                cur.push(c);
-                cur_is_word = Some(is_word);
-            }
-            None => {
-                cur.push(c);
-                cur_is_word = Some(is_word);
-            }
+    let mut previous = 0;
+    for (word, start, end) in word_spans(s) {
+        if previous < start {
+            out.push(Tok::Sep(s[previous..start].to_string()));
         }
+        out.push(Tok::Word(word.to_string()));
+        previous = end;
     }
-    if let Some(prev) = cur_is_word {
-        out.push(finish(prev, cur));
+    if previous < s.len() {
+        out.push(Tok::Sep(s[previous..].to_string()));
     }
     out
-}
-
-fn finish(is_word: bool, text: String) -> Tok {
-    if is_word {
-        Tok::Word(text)
-    } else {
-        Tok::Sep(text)
-    }
-}
-
-/// The same "word char" rule the keystroke buffer uses
-/// (`hyprcorrect_core::buffer::is_word_char`): alphanumerics plus the
-/// apostrophe, so contractions like `don't` stay one word but commas
-/// and periods are separators. Duplicated here to keep this module
-/// dependency-light; the two must agree on what a "word" is.
-fn is_word_char(c: char) -> bool {
-    c.is_alphanumeric() || c == '\''
 }
 
 /// Indices into `b` of the words matched by an LCS of `a` and `b`.
@@ -525,6 +487,19 @@ mod tests {
         assert_eq!(fields(&segs), vec!["café"]);
         assert_eq!(reconstruct(&segs), "café au lait");
         assert_eq!(field_start_offset(&segs, 0), Some(0));
+    }
+
+    #[test]
+    fn curly_contractions_and_combining_marks_remain_whole_words() {
+        assert_eq!(word_list("“That's good.”"), ["That's", "good"]);
+        assert_eq!(word_list("“That’s good.”"), ["That’s", "good"]);
+        assert_eq!(word_list("cafe\u{301} next"), ["cafe\u{301}", "next"]);
+        let original = "Das gooda";
+        let corrected = "“That’s good.”";
+        let layout = align(original, corrected).unwrap();
+        assert_eq!(layout.orig_cols, layout.corr_cols);
+        assert_eq!(fields(&diff(original, corrected)), ["That’s", "good"]);
+        assert_eq!(reconstruct(&diff(original, corrected)), corrected);
     }
 
     #[test]

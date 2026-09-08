@@ -31,6 +31,7 @@ fs2.workspace = true
 getrandom.workspace = true
 sha2.workspace = true
 url.workspace = true
+unicode-segmentation = "1.13.2"
 
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true

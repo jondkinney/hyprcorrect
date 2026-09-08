@@ -37,6 +37,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Align review cards with shared padding and measured glyph positions in both
+  Vim and word-edit modes. Preserve leading quotes and real whitespace, keep
+  smart-apostrophe contractions and combining marks together, and share wrap
+  boundaries without adding alignment spaces to the replacement.
 - Show complete bar-menu shortcuts with the same modifier glyphs and Super logo
   as Preferences; wrap longer chords instead of eliding their modifiers.
 - Persist Linux LLM credentials through Secret Service instead of the volatile

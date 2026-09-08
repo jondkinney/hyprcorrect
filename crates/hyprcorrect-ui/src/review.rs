@@ -25,6 +25,7 @@ use eframe::egui;
 use egui::text::{CCursor, CCursorRange, LayoutJob};
 use hyprcorrect_core::runtime::{self, ReviewRequest};
 
+use crate::review_layout;
 use crate::vimedit::{self, VimEdit, VimKey, VimOutcome};
 use crate::worddiff::{self, Segment};
 
@@ -640,7 +641,7 @@ impl ReviewApp {
                 ui.heading("Review correction");
                 ui.add_space(16.0);
                 section_label(ui, "Original");
-                original_card(ui, &self.request.original, &self.request.original, None);
+                original_card(ui, &self.request.original, &self.request.original);
                 ui.add_space(18.0);
                 ui.horizontal(|ui| {
                     ui.add(egui::Spinner::new().size(16.0));
@@ -655,213 +656,115 @@ impl ReviewApp {
     }
 
     fn render_word(&mut self, ui: &mut egui::Ui) {
-        // Precompute a column view of the corrected sentence: each word's
-        // text + trailing separator, and which words are editable fields
-        // (by their segment index). The field text stays owned by
-        // `segments` so edits flow back through `reconstruct`.
-        let (corr_words, corr_seps) = words_and_seps(&self.request.corrected);
         let corr_field = field_map(&self.segments);
-        // Widen each column to fit the field's *current* text, so a field
-        // the user has grown by typing re-wraps with everything else
-        // instead of pushing the rest of the line off-screen.
-        let layout = self.align.clone().map(|mut l| {
-            for (k, &c) in l.corr_cols.iter().enumerate() {
-                if c >= l.col_widths.len() {
-                    continue;
-                }
-                let word = match corr_field.get(k).copied().flatten() {
-                    Some(seg) => self.segments[seg].text().chars().count(),
-                    None => corr_words.get(k).map_or(0, |w| w.chars().count()),
-                };
-                let punct = corr_seps
-                    .get(k)
-                    .map_or(0, |s| worddiff::split_separator(s).0.chars().count());
-                l.col_widths[c] = l.col_widths[c].max(word + punct);
+        let mut corrected = review_layout::Text::parse(&self.request.corrected);
+        // Keep each editable segment in its original column, even while the
+        // user clears it or types spaces. Only its measured width changes.
+        for (k, (word, _)) in corrected.words.iter_mut().enumerate() {
+            if let Some(seg) = corr_field.get(k).copied().flatten() {
+                *word = self.segments[seg].text().to_string();
             }
-            l
-        });
-
+        }
+        let layout = measured_review_layout(
+            ui,
+            review_layout::Text::parse(&self.request.original),
+            corrected,
+            self.align.as_ref(),
+        );
         ui.heading("Review correction");
         ui.add_space(16.0);
         section_label(ui, "Original");
-        original_card(
-            ui,
-            &self.request.original,
-            &self.request.corrected,
-            layout.as_ref(),
-        );
-
+        aligned_original_card(ui, &layout);
         ui.add_space(18.0);
-        if self.field_segments.is_empty() {
-            section_label(ui, "Proposed  ·  Ctrl+E to edit in vim");
-            let corrected = self.request.corrected.clone();
-            card(ui, |ui| {
-                ui.label(
-                    egui::RichText::new(corrected)
-                        .font(prose_font())
-                        .color(TEXT_FG),
-                );
-            });
-            return;
-        }
         section_label(
             ui,
-            "Proposed  ·  type to replace · Tab/arrows to move · Ctrl+E for vim",
+            if self.field_segments.is_empty() {
+                "Proposed  ·  Ctrl+E to edit in vim"
+            } else {
+                "Proposed  ·  type to replace · Tab/arrows to move · Ctrl+E for vim"
+            },
         );
 
         let pending = self.pending_focus;
-        let mut new_focused: Option<usize> = None;
-        let mut new_caret: Option<(usize, usize, bool)> = None;
+        let mut new_focused = None;
+        let mut new_caret = None;
         let mut consumed_pending = false;
-        let segments = &mut self.segments;
-
         card(ui, |ui| {
+            let (rect, _) = ui.allocate_exact_size(layout.size, egui::Sense::hover());
+            let origin = rect.min;
             let font = mono_font();
             let cw = char_width(ui, &font);
             let row_h = ui.fonts(|f| f.row_height(&font));
-            let Some(l) = &layout else { return };
-            let ncols = l.col_widths.len();
-            // column index → corrected-word index sitting in it.
-            let mut col_word: Vec<Option<usize>> = vec![None; ncols];
-            for (k, &c) in l.corr_cols.iter().enumerate() {
-                if c < ncols {
-                    col_word[c] = Some(k);
-                }
-            }
-            // Wrap by hand so this card breaks at exactly the same columns
-            // as the Original card above — editable fields are a hair wider
-            // than padded labels, so egui's auto-wrap would drift the two
-            // rows apart over a long line.
-            let rows = wrap_columns(&l.col_widths, ui.available_width(), cw);
-            // Separators are explicit, so no horizontal item gap; the
-            // vertical gap gives wrapped lines ~1.5 line-height.
-            ui.spacing_mut().item_spacing = egui::vec2(0.0, row_h * 0.5);
-
-            let mut field_ord = 0usize;
-            for &(c0, c1) in &rows {
-                let segments = &mut *segments;
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 0.0;
-                    // `c` indexes several column arrays and is used as `c + 1`.
-                    #[allow(clippy::needless_range_loop)]
-                    for c in c0..c1 {
-                        let width = l.col_widths[c];
-                        let Some(k) = col_word[c] else {
-                            // Deletion column — a blank gap on the corrected
-                            // row so following words stay under their originals.
-                            ui.add_space((width + 1) as f32 * cw);
-                            continue;
-                        };
-                        let sep = corr_seps.get(k).cloned().unwrap_or_default();
-                        // Punctuation bound to the word is folded into the
-                        // column (so a trailing comma can't shove later
-                        // columns sideways); only the whitespace separates
-                        // columns.
-                        let (punct, ws) = worddiff::split_separator(&sep);
-                        let punct_chars = punct.chars().count();
-                        match corr_field.get(k).copied().flatten() {
-                            // Unchanged word: word + punctuation, padded to
-                            // the column.
-                            None => {
-                                let cell = format!("{}{punct}", corr_words[k]);
-                                let padded = format!("{cell:<width$}");
-                                ui.label(
-                                    egui::RichText::new(padded)
-                                        .font(font.clone())
-                                        .color(egui::Color32::from_gray(215)),
-                                );
-                            }
-                            // Changed/inserted word: editable field filling the
-                            // column minus its punctuation (growing only if
-                            // typed past it), then the punctuation alongside.
-                            Some(seg_idx) => {
-                                let this_ord = field_ord;
-                                field_ord += 1;
-                                if let Segment::Field(t) = &mut segments[seg_idx] {
-                                    let id = egui::Id::new(("hc_review_field", seg_idx));
-                                    let chars = t.chars().count();
-                                    let w =
-                                        width.saturating_sub(punct_chars).max(chars) as f32 * cw;
-                                    let out = egui::TextEdit::singleline(t)
-                                        .id(id)
-                                        .frame(false)
-                                        // We drive Tab/Shift+Tab ourselves
-                                        // (focus_relative). Locking tab to the
-                                        // field stops egui latching its own
-                                        // focus move in begin_pass — without
-                                        // this, Shift+Tab ejects to the action
-                                        // buttons instead of cycling fields
-                                        // backward. (Singleline never inserts a
-                                        // tab char; that path is multiline-only.)
-                                        .lock_focus(true)
-                                        .desired_width(w)
-                                        .margin(egui::Margin::ZERO)
-                                        .font(font.clone())
-                                        .text_color(egui::Color32::from_gray(238))
-                                        .show(ui);
-
-                                    // Blue squiggle spans the word, not the column.
-                                    let rect = out.response.rect;
-                                    let focused =
-                                        out.response.has_focus() || pending == Some(this_ord);
-                                    let sq_color = if focused {
-                                        SQUIGGLE_BLUE
-                                    } else {
-                                        SQUIGGLE_BLUE.gamma_multiply(0.65)
-                                    };
-                                    let sq_right = rect.left() + chars as f32 * cw;
-                                    squiggle(
-                                        ui.painter(),
-                                        rect.left(),
-                                        sq_right,
-                                        rect.bottom(),
-                                        sq_color,
-                                    );
-
-                                    if pending == Some(this_ord) {
-                                        out.response.request_focus();
-                                        let mut state = out.state;
-                                        state.cursor.set_char_range(Some(CCursorRange::two(
-                                            CCursor::new(0),
-                                            CCursor::new(chars),
-                                        )));
-                                        state.store(ui.ctx(), id);
-                                        consumed_pending = true;
-                                        new_focused = Some(this_ord);
-                                        new_caret = Some((0, chars, true));
-                                    } else if out.response.has_focus() {
-                                        new_focused = Some(this_ord);
-                                        let (caret, sel) = out
-                                            .cursor_range
-                                            .map(|r| {
-                                                (
-                                                    r.primary.index,
-                                                    r.primary.index != r.secondary.index,
-                                                )
-                                            })
-                                            .unwrap_or((chars, false));
-                                        new_caret = Some((caret, chars, sel));
-                                    }
-                                }
-                                if punct_chars > 0 {
-                                    ui.label(
-                                        egui::RichText::new(punct.to_string())
-                                            .font(font.clone())
-                                            .color(egui::Color32::from_gray(215)),
-                                    );
-                                }
-                            }
-                        }
-                        // Whitespace gap to the next column (its own text, or a
-                        // synthesized space when more columns follow this row).
-                        let ws_chars = ws.chars().count();
-                        if ws_chars > 0 {
-                            ui.add_space(ws_chars as f32 * cw);
-                        } else if c + 1 < c1 {
-                            ui.add_space(cw);
-                        }
-                    }
+            layout.corrected.leading.paint(ui, origin, TEXT_FG);
+            let mut field_ord = 0;
+            for (k, run) in layout.corrected.words.iter().enumerate() {
+                let Some(seg_idx) = corr_field.get(k).copied().flatten() else {
+                    run.paint(ui, origin, TEXT_FG);
+                    continue;
+                };
+                let this_ord = field_ord;
+                field_ord += 1;
+                let Segment::Field(text) = &mut self.segments[seg_idx] else {
+                    continue;
+                };
+                run.paint_separator(ui, origin, TEXT_FG);
+                let word_width = ui.fonts(|f| {
+                    f.layout_no_wrap(text.clone(), font.clone(), TEXT_FG)
+                        .size()
+                        .x
                 });
+                let width = (word_width.max(cw) + 1.0).min(layout.size.x);
+                let mut field_ui = ui.new_child(
+                    egui::UiBuilder::new()
+                        .max_rect(egui::Rect::from_min_size(
+                            origin + run.at.to_vec2(),
+                            egui::vec2(width, row_h),
+                        ))
+                        .layout(egui::Layout::top_down(egui::Align::Min)),
+                );
+                let id = egui::Id::new(("hc_review_field", seg_idx));
+                let out = egui::TextEdit::singleline(text)
+                    .id(id)
+                    .frame(false)
+                    // Tab navigation belongs to this review, including Shift+Tab.
+                    .lock_focus(true)
+                    .desired_width(width)
+                    .margin(egui::Margin::ZERO)
+                    .font(font.clone())
+                    .text_color(egui::Color32::from_gray(238))
+                    .show(&mut field_ui);
+                let chars = text.chars().count();
+                let focused = out.response.has_focus() || pending == Some(this_ord);
+                squiggle(
+                    ui.painter(),
+                    out.galley_pos.x,
+                    out.galley_pos.x + out.galley.size().x,
+                    out.response.rect.bottom(),
+                    if focused {
+                        SQUIGGLE_BLUE
+                    } else {
+                        SQUIGGLE_BLUE.gamma_multiply(0.65)
+                    },
+                );
+                if pending == Some(this_ord) {
+                    out.response.request_focus();
+                    let mut state = out.state;
+                    state.cursor.set_char_range(Some(CCursorRange::two(
+                        CCursor::new(0),
+                        CCursor::new(chars),
+                    )));
+                    state.store(ui.ctx(), id);
+                    consumed_pending = true;
+                    new_focused = Some(this_ord);
+                    new_caret = Some((0, chars, true));
+                } else if out.response.has_focus() {
+                    new_focused = Some(this_ord);
+                    let (caret, selected) = out
+                        .cursor_range
+                        .map(|r| (r.primary.index, r.primary.index != r.secondary.index))
+                        .unwrap_or((chars, false));
+                    new_caret = Some((caret, chars, selected));
+                }
             }
         });
 
@@ -1086,139 +989,78 @@ impl ReviewApp {
         let (text, cursor, mode, status) = match self.vim.as_ref() {
             Some(v) => (v.text().to_string(), v.cursor(), v.mode(), v.status_line()),
             None => {
-                original_card(ui, &self.request.original, &self.request.corrected, None);
+                original_card(ui, &self.request.original, &self.request.corrected);
                 return;
             }
         };
 
-        // Align the Original to the *live* buffer so each original word
-        // sits above the word it became, the same column grid as word-edit
-        // mode.
-        let layout = worddiff::align(&self.request.original, &text);
-        original_card(ui, &self.request.original, &text, layout.as_ref());
+        let pairing = worddiff::align(&self.request.original, &text);
+        let layout = measured_review_layout(
+            ui,
+            review_layout::Text::parse(&self.request.original),
+            review_layout::Text::parse(&text),
+            pairing.as_ref(),
+        );
+        aligned_original_card(ui, &layout);
         ui.add_space(18.0);
         section_label(ui, "Corrected");
 
-        let marks = self.vim_marks.clone();
         let font = mono_font();
-        let fg = TEXT_FG;
         let accent = egui::Color32::from_rgb(120, 190, 255);
         let on_block = egui::Color32::from_gray(20);
-
-        egui::Frame::new()
-            .fill(CARD_BG)
-            .corner_radius(egui::CornerRadius::same(8))
-            .inner_margin(egui::Margin::symmetric(14, 12))
-            .show(ui, |ui| {
-                ui.set_min_width(ui.available_width());
-                let wrap_width = ui.available_width();
-                let cw = char_width(ui, &font);
-                let row_h = ui.fonts(|f| f.row_height(&font));
-
-                // Column-pad the buffer for display so it lines up under the
-                // Original, breaking at the same columns. `map` turns a raw
-                // buffer char index into its index in the padded string, so
-                // the vim caret and squiggles (which index the raw buffer)
-                // still land correctly. The caret is painted as an overlay,
-                // so switching INSERT/NORMAL never shifts a glyph.
-                let (disp, map) = match &layout {
-                    Some(l) if !text.is_empty() => {
-                        let rows = wrap_columns(&l.col_widths, wrap_width, cw);
-                        aligned_display(&text, l, &rows)
-                    }
-                    _ => (text.clone(), (0..=text.chars().count()).collect()),
-                };
-                let d = |raw: usize| -> usize { map.get(raw).copied().unwrap_or(0) };
-
-                let mut job = LayoutJob::default();
-                job.wrap.max_width = wrap_width;
-                job.append(
-                    &disp,
-                    0.0,
-                    egui::TextFormat {
-                        font_id: font.clone(),
-                        color: fg,
-                        // Match the Original card's row pitch — it spaces its
-                        // rows by row_h*0.5 via item_spacing, i.e. a 1.5×
-                        // line height. The galley defaults to the font's tight
-                        // row height, which made the Corrected box look more
-                        // cramped than the Original. Because every glyph gets
-                        // the same line_height, egui's valign term cancels
-                        // (max_row_height == glyph.line_height) and the glyph is
-                        // top-anchored in the taller row with the extra space
-                        // *below* it — so the caret/squiggles below anchor from
-                        // the row top (= glyph top), not the row bottom.
-                        line_height: Some(row_h * 1.5),
-                        ..Default::default()
-                    },
-                );
-                let galley = ui.fonts(|f| f.layout_job(job));
-                let (rect, _) = ui.allocate_exact_size(
-                    egui::vec2(wrap_width, galley.size().y.max(row_h)),
-                    egui::Sense::hover(),
-                );
-                let origin = rect.min;
-                ui.painter().galley(origin, galley.clone(), fg);
-
-                // Blue squiggles under the corrections not yet touched.
-                for &(bs, be) in marks.iter().flatten() {
-                    if bs >= be || be > text.len() {
-                        continue;
-                    }
-                    let cs = d(text[..bs].chars().count());
-                    let ce = d(text[..be].chars().count());
-                    let r0 = galley
-                        .pos_from_cursor(CCursor::new(cs))
-                        .translate(origin.to_vec2());
-                    let r1 = galley
-                        .pos_from_cursor(CCursor::new(ce))
-                        .translate(origin.to_vec2());
-                    let x1 = if (r0.min.y - r1.min.y).abs() < 1.0 {
-                        r1.min.x
-                    } else {
-                        origin.x + galley.size().x
-                    };
-                    // Glyph is top-anchored in the 1.5× row, so its bottom is
-                    // row_top + row_h, not the row's max.y (which includes the
-                    // extra space below).
-                    squiggle(ui.painter(), r0.min.x, x1, r0.min.y + row_h, SQUIGGLE_BLUE);
+        // Both cards use the same frame, content origin and measured layout.
+        card(ui, |ui| {
+            let (rect, _) = ui.allocate_exact_size(layout.size, egui::Sense::hover());
+            let origin = rect.min;
+            layout.corrected.paint(ui, origin, TEXT_FG);
+            for &(bs, be) in self.vim_marks.iter().flatten() {
+                if bs >= be || !text.is_char_boundary(bs) || !text.is_char_boundary(be) {
+                    continue;
                 }
-
-                let at = cursor.min(text.len());
-                let char_idx = d(text[..at].chars().count());
-                let caret = galley
-                    .pos_from_cursor(CCursor::new(char_idx))
-                    .translate(origin.to_vec2());
-                // The cursor rect spans the taller 1.5× line box; the glyph is
-                // top-anchored within it, so the glyph's own cell starts at the
-                // row top. Draw the caret one `row_h` tall from there instead of
-                // filling the whole (taller) line.
-                let glyph_top = egui::pos2(caret.min.x, caret.min.y);
-                match mode {
-                    vimedit::Mode::Insert => {
-                        // Thin i-beam between glyphs.
-                        let ibeam = egui::Rect::from_min_size(glyph_top, egui::vec2(2.0, row_h));
-                        ui.painter().rect_filled(ibeam, 0.0, accent);
-                    }
-                    _ => {
-                        // Block over the character under the cursor — one
-                        // monospace cell wide (never the padding after it).
-                        let block = egui::Rect::from_min_size(glyph_top, egui::vec2(cw, row_h));
-                        ui.painter().rect_filled(block, 0.0, accent);
-                        if let Some(ch) = text[at..].chars().next() {
-                            if ch != '\n' {
-                                ui.painter().text(
-                                    glyph_top,
-                                    egui::Align2::LEFT_TOP,
-                                    ch,
-                                    font.clone(),
-                                    on_block,
-                                );
-                            }
-                        }
+                let chars = text[..bs].chars().count()..text[..be].chars().count();
+                for rect in layout.corrected.range_rects(chars) {
+                    let rect = rect.translate(origin.to_vec2());
+                    squiggle(
+                        ui.painter(),
+                        rect.left(),
+                        rect.right(),
+                        rect.bottom(),
+                        SQUIGGLE_BLUE,
+                    );
+                }
+            }
+            let at = cursor.min(text.len());
+            let char_idx = text[..at].chars().count();
+            let caret = layout.corrected.caret(char_idx).translate(origin.to_vec2());
+            let row_h = ui.fonts(|f| f.row_height(&font));
+            let glyph_top = caret.min;
+            match mode {
+                vimedit::Mode::Insert => {
+                    let ibeam = egui::Rect::from_min_size(glyph_top, egui::vec2(2.0, row_h));
+                    ui.painter().rect_filled(ibeam, 0.0, accent);
+                }
+                _ => {
+                    let width = layout
+                        .corrected
+                        .range_rects(char_idx..char_idx + 1)
+                        .first()
+                        .map_or_else(|| char_width(ui, &font), egui::Rect::width);
+                    let block = egui::Rect::from_min_size(glyph_top, egui::vec2(width, row_h));
+                    ui.painter().rect_filled(block, 0.0, accent);
+                    if let Some(ch) = text[at..].chars().next()
+                        && ch != '\n'
+                    {
+                        ui.painter().text(
+                            glyph_top,
+                            egui::Align2::LEFT_TOP,
+                            ch,
+                            font.clone(),
+                            on_block,
+                        );
                     }
                 }
-            });
+            }
+        });
 
         // z= spell-suggest dropdown, inline below the editor.
         let dropdown = self
@@ -1684,7 +1526,6 @@ const SQUIGGLE_RED: egui::Color32 = egui::Color32::from_rgb(232, 92, 92);
 // the design system can't drift. (SQUIGGLE_RED has no exact kanso match, so
 // it stays a local literal.)
 const SQUIGGLE_BLUE: egui::Color32 = kanso::palette::INFO;
-const CARD_BG: egui::Color32 = kanso::palette::CARD;
 const TEXT_FG: egui::Color32 = kanso::palette::TEXT;
 
 /// The prose font for the Original / Proposed text, shared by the
@@ -1700,269 +1541,57 @@ fn card<R>(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
     kanso::widgets::card(ui, add)
 }
 
-/// The "Original" card: the user's text with a red squiggle under each
-/// word the corrector changed. With `align` widths it renders monospace
-/// and pads each word to its column so the words above line up with the
-/// corrections below.
-fn original_card(
-    ui: &mut egui::Ui,
-    original: &str,
-    corrected: &str,
-    align: Option<&worddiff::AlignLayout>,
-) {
+/// Content width inside the shared card frame, used once for both rows.
+fn measured_review_layout(
+    ui: &egui::Ui,
+    original: review_layout::Text,
+    corrected: review_layout::Text,
+    pairing: Option<&worddiff::AlignLayout>,
+) -> review_layout::Layout {
+    let inset = f32::from(kanso::metrics::CARD_PAD_X) + kanso::metrics::BORDER_WIDTH;
+    review_layout::Layout::new(
+        ui,
+        &mono_font(),
+        original,
+        corrected,
+        pairing,
+        ui.available_width() - 2.0 * inset,
+    )
+}
+
+fn aligned_original_card(ui: &mut egui::Ui, layout: &review_layout::Layout) {
     card(ui, |ui| {
-        if let Some(layout) = align {
-            paint_aligned_original(ui, original, corrected, layout);
-        } else {
-            let ranges = worddiff::changed_word_ranges(original, corrected);
-            paint_text_with_squiggles(
-                ui,
-                original,
-                &ranges,
-                kanso::palette::TEXT_MUTED,
-                SQUIGGLE_RED,
-            );
+        let (rect, _) = ui.allocate_exact_size(layout.size, egui::Sense::hover());
+        layout
+            .original
+            .paint(ui, rect.min, kanso::palette::TEXT_MUTED);
+        for chars in &layout.original_changes {
+            for underline in layout.original.range_rects(chars.clone()) {
+                let underline = underline.translate(rect.min.to_vec2());
+                squiggle(
+                    ui.painter(),
+                    underline.left(),
+                    underline.right(),
+                    underline.bottom(),
+                    SQUIGGLE_RED,
+                );
+            }
         }
     });
 }
 
-/// Render `original` in monospace, walking the shared column grid so each
-/// word sits directly above the correction in the Proposed card — a blank
-/// gap where the correction inserted a word, a padded word elsewhere, and
-/// a red squiggle under each word the correction changed or removed.
-fn paint_aligned_original(
-    ui: &mut egui::Ui,
-    original: &str,
-    corrected: &str,
-    layout: &worddiff::AlignLayout,
-) {
-    let font = mono_font();
-    let fg = kanso::palette::TEXT_MUTED;
-    let (orig_words, orig_seps) = words_and_seps(original);
-    let (corr_words, _) = words_and_seps(corrected);
-
-    let ncols = layout.col_widths.len();
-    let mut col_orig: Vec<Option<usize>> = vec![None; ncols];
-    for (k, &c) in layout.orig_cols.iter().enumerate() {
-        if c < ncols {
-            col_orig[c] = Some(k);
-        }
-    }
-    let mut col_corr: Vec<Option<usize>> = vec![None; ncols];
-    for (k, &c) in layout.corr_cols.iter().enumerate() {
-        if c < ncols {
-            col_corr[c] = Some(k);
-        }
-    }
-
-    let cw = char_width(ui, &font);
-    let row_h = ui.fonts(|f| f.row_height(&font));
-    // Same hand-wrap as the Proposed card so the two stay column-aligned
-    // across line breaks.
-    let rows = wrap_columns(&layout.col_widths, ui.available_width(), cw);
-    ui.spacing_mut().item_spacing = egui::vec2(0.0, row_h * 0.5);
-    for &(c0, c1) in &rows {
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 0.0;
-            // `c` indexes several column arrays and is used as `c + 1`.
-            #[allow(clippy::needless_range_loop)]
-            for c in c0..c1 {
-                let width = layout.col_widths[c];
-                let Some(k) = col_orig[c] else {
-                    // Insertion column — blank gap below the inserted correction.
-                    ui.add_space((width + 1) as f32 * cw);
-                    continue;
-                };
-                let word = &orig_words[k];
-                // Changed when the correction put a different word in this
-                // column, or removed it (no corrected word here).
-                let changed = match col_corr[c] {
-                    Some(ck) => corr_words[ck] != *word,
-                    None => true,
-                };
-                // Fold this word's punctuation into its column, matching the
-                // Proposed card; only whitespace separates columns.
-                let (punct, ws) = worddiff::split_separator(&orig_seps[k]);
-                let cell = format!("{word}{punct}");
-                let padded = format!("{cell:<width$}");
-                let resp = ui.label(egui::RichText::new(padded).font(font.clone()).color(fg));
-                if changed {
-                    let r = resp.rect;
-                    squiggle(
-                        ui.painter(),
-                        r.left(),
-                        r.left() + word.chars().count() as f32 * cw,
-                        r.bottom(),
-                        SQUIGGLE_RED,
-                    );
-                }
-                let ws_chars = ws.chars().count();
-                if ws_chars > 0 {
-                    ui.add_space(ws_chars as f32 * cw);
-                } else if c + 1 < c1 {
-                    ui.add_space(cw);
-                }
-            }
-        });
-    }
-}
-
-/// Greedily pack columns into visual rows that each fit within `avail`
-/// (column width + one separator, in monospace `cw`). Both cards use the
-/// same widths and width, so they wrap at identical columns and stay
-/// aligned across the break. Returns half-open `[start, end)` ranges.
-fn wrap_columns(col_widths: &[usize], avail: f32, cw: f32) -> Vec<(usize, usize)> {
-    let mut rows = Vec::new();
-    let mut start = 0usize;
-    let mut width = 0.0f32; // px of the current row's content (no trailing sep)
-    for (c, &w) in col_widths.iter().enumerate() {
-        // A column adds its width, plus one separator *before* it unless
-        // it's first on the row — the last column has no trailing sep, so
-        // don't count one (that would wrap a line that actually fits).
-        let add = (if c == start { w } else { w + 1 }) as f32 * cw;
-        if c > start && width + add > avail {
-            rows.push((start, c));
-            start = c;
-            width = w as f32 * cw;
-        } else {
-            width += add;
-        }
-    }
-    rows.push((start, col_widths.len()));
-    rows
-}
-
-/// Column-pad `buffer` (the corrected side of `layout`) into a monospace
-/// display string that lines up under the Original card, breaking at the
-/// same `rows`. Returns the padded string plus a map from each raw char
-/// index (`0..=char_len`) to its char index in the padded string — so the
-/// vim caret and squiggles, which index the raw buffer, land in the right
-/// place. Padding is appended *after* each word's separator space (so the
-/// caret on the space after a shortened word stays tight against the word),
-/// with gaps/newlines inserted; every raw char keeps its identity and maps
-/// cleanly.
-fn aligned_display(
-    buffer: &str,
-    layout: &worddiff::AlignLayout,
-    rows: &[(usize, usize)],
-) -> (String, Vec<usize>) {
-    let raw_len = buffer.chars().count();
-    let mut map = vec![0usize; raw_len + 1];
-    let mut disp = String::new();
-    let mut di = 0usize; // display char count so far
-
-    // Buffer words and the separator following each, with raw char offsets.
-    let mut words: Vec<(usize, String)> = Vec::new();
-    let mut seps: Vec<(usize, String)> = Vec::new();
-    let mut leading: Option<(usize, String)> = None;
-    let mut rc = 0usize;
-    for (is_word, t) in worddiff::split_tokens(buffer) {
-        let len = t.chars().count();
-        if is_word {
-            words.push((rc, t));
-            seps.push((rc + len, String::new()));
-        } else if let Some(last) = seps.last_mut() {
-            *last = (rc, t);
-        } else {
-            leading = Some((rc, t));
-        }
-        rc += len;
-    }
-
-    let ncols = layout.col_widths.len();
-    let mut col_word: Vec<Option<usize>> = vec![None; ncols];
-    for (k, &c) in layout.corr_cols.iter().enumerate() {
-        if c < ncols {
-            col_word[c] = Some(k);
-        }
-    }
-    let mut is_row_start = vec![false; ncols];
-    for &(c0, _) in rows.iter().skip(1) {
-        if c0 < ncols {
-            is_row_start[c0] = true;
-        }
-    }
-
-    let push = |disp: &mut String, di: &mut usize, ch: char| {
-        disp.push(ch);
-        *di += 1;
-    };
-
-    if let Some((start, sep)) = leading {
-        for (ci, ch) in sep.chars().enumerate() {
-            map[start + ci] = di;
-            push(&mut disp, &mut di, ch);
-        }
-    }
-    for c in 0..ncols {
-        if is_row_start[c] {
-            push(&mut disp, &mut di, '\n');
-        }
-        let width = layout.col_widths[c];
-        let Some(k) = col_word[c] else {
-            // Deletion column — blank gap (display-only) + a separator space.
-            for _ in 0..width + 1 {
-                push(&mut disp, &mut di, ' ');
-            }
-            continue;
-        };
-        let (wstart, word) = &words[k];
-        let wlen = word.chars().count();
-        for (ci, ch) in word.chars().enumerate() {
-            map[wstart + ci] = di;
-            push(&mut disp, &mut di, ch);
-        }
-        let (sep_start, sep) = &seps[k];
-        let (punct, ws) = worddiff::split_separator(sep);
-        let punct_len = punct.chars().count();
-        for (ci, ch) in punct.chars().enumerate() {
-            map[sep_start + ci] = di;
-            push(&mut disp, &mut di, ch);
-        }
-        let pad = width.saturating_sub(wlen + punct_len);
-        // Emit the real separator space *before* the alignment padding so it
-        // maps to the slot right after the word. A `cw` that shortens a word
-        // leaves the caret on this space; we want it tight against the word
-        // with the column padding to its right, not jumped to the column's
-        // far edge. Exception: a separator newline (a user INSERT-Enter) ends
-        // the row, so any padding has to stay before it.
-        let pad_first = ws.contains('\n');
-        if pad_first {
-            for _ in 0..pad {
-                push(&mut disp, &mut di, ' ');
-            }
-        }
-        for (ci, ch) in ws.chars().enumerate() {
-            map[sep_start + punct_len + ci] = di;
-            // Keep real newlines (INSERT-Enter line breaks) — collapsing
-            // them would lose multi-line editing.
-            push(&mut disp, &mut di, ch);
-        }
-        if !pad_first {
-            for _ in 0..pad {
-                push(&mut disp, &mut di, ' ');
-            }
-        }
-    }
-    map[raw_len] = di;
-    (disp, map)
-}
-
-/// The words of `s` in order, each paired with the separator run that
-/// follows it (empty for the last word). A leading separator before the
-/// first word is dropped — sentences start with a word in practice.
-fn words_and_seps(s: &str) -> (Vec<String>, Vec<String>) {
-    let mut words = Vec::new();
-    let mut seps = Vec::new();
-    for (is_word, tok) in worddiff::split_tokens(s) {
-        if is_word {
-            words.push(tok);
-            seps.push(String::new());
-        } else if let Some(last) = seps.last_mut() {
-            *last = tok;
-        }
-    }
-    (words, seps)
+/// Unaligned original text while a correction is still pending.
+fn original_card(ui: &mut egui::Ui, original: &str, corrected: &str) {
+    card(ui, |ui| {
+        let ranges = worddiff::changed_word_ranges(original, corrected);
+        paint_text_with_squiggles(
+            ui,
+            original,
+            &ranges,
+            kanso::palette::TEXT_MUTED,
+            SQUIGGLE_RED,
+        );
+    });
 }
 
 /// Corrected-word index → `Some(segment index)` when that word is an
@@ -1990,7 +1619,7 @@ fn mono_font() -> egui::FontId {
     egui::FontId::monospace(16.0)
 }
 
-/// Width of one monospace character (every glyph is the same width).
+/// Nominal space width for an empty field or an end-of-line caret.
 fn char_width(ui: &egui::Ui, font: &egui::FontId) -> f32 {
     ui.fonts(|f| f.glyph_width(font, ' '))
 }
@@ -2232,18 +1861,116 @@ mod tests {
     use super::*;
 
     #[test]
-    fn caret_after_shortened_word_maps_tight() {
-        // After a `cw` shortens "investigte" → "investi", the caret sits on
-        // the space that follows. In the column-aligned display it must map
-        // to the slot right after the word, not past the alignment padding.
-        let original = "investigte the";
-        let buffer = "investi the"; // 'i' is char 6, the space is char 7
-        let layout = worddiff::align(original, buffer).expect("layout");
-        let rows = wrap_columns(&layout.col_widths, 10_000.0, 8.0); // one row
-        let (_disp, map) = aligned_display(buffer, &layout, &rows);
-        // The space (raw char 7) lands immediately after the last 'i'
-        // (raw char 6) — no column padding is skipped before the caret.
-        assert_eq!(map[7], map[6] + 1);
+    fn both_review_modes_paint_paired_words_at_the_same_card_positions() {
+        fn text_shapes(shape: &egui::Shape, texts: &mut Vec<(String, egui::Pos2)>) {
+            match shape {
+                egui::Shape::Text(text) => {
+                    // Separator-only painting has an invisible word; check
+                    // the real TextEdit glyphs instead of that placeholder.
+                    if text
+                        .galley
+                        .job
+                        .sections
+                        .first()
+                        .is_some_and(|s| s.format.color != egui::Color32::TRANSPARENT)
+                    {
+                        texts.push((text.galley.job.text.clone(), text.pos));
+                    }
+                }
+                egui::Shape::Vec(shapes) => {
+                    for shape in shapes {
+                        text_shapes(shape, texts);
+                    }
+                }
+                _ => {}
+            }
+        }
+        for (original, corrected) in [
+            ("Das gooda", "That's good"),
+            ("“Das gooda”", "That’s good."),
+            (
+                "teh quicke browne foxe jumpd",
+                "the, quick brown fox jumped",
+            ),
+        ] {
+            for mode in [EditMode::Word, EditMode::Vim] {
+                for scale in [1.0, 1.25, 2.0] {
+                    for width in [240.0, 620.0] {
+                        let request = ReviewRequest {
+                            original: original.into(),
+                            corrected: corrected.into(),
+                            trailing: String::new(),
+                            chars_before_caret: 0,
+                            chars_after_caret: 0,
+                            window_address: String::new(),
+                            suggestions: Vec::new(),
+                            pending: true,
+                            screen_width: width,
+                            screen_height: 2000.0,
+                            llm_available: false,
+                            from_llm: false,
+                        };
+                        let mut app = ReviewApp::new(request);
+                        app.pending_initial_vim = false;
+                        app.def_source = hyprcorrect_core::DefinitionSource::Off;
+                        app.request.pending = false;
+                        app.load_review();
+                        if mode == EditMode::Vim {
+                            app.enter_vim();
+                        }
+                        let ctx = egui::Context::default();
+                        ctx.set_pixels_per_point(scale);
+                        let output = ctx.run(
+                            egui::RawInput {
+                                screen_rect: Some(egui::Rect::from_min_size(
+                                    egui::Pos2::ZERO,
+                                    egui::vec2(width, 2000.0),
+                                )),
+                                ..Default::default()
+                            },
+                            |ctx| {
+                                egui::CentralPanel::default().show(ctx, |ui| match mode {
+                                    EditMode::Word => app.render_word(ui),
+                                    EditMode::Vim => app.render_vim(ui),
+                                });
+                            },
+                        );
+                        let mut texts = Vec::new();
+                        for clipped in output.shapes {
+                            text_shapes(&clipped.shape, &mut texts);
+                        }
+                        let position = |word: &str| {
+                            texts
+                                .iter()
+                                .find(|(text, _)| {
+                                    text.strip_prefix(word).is_some_and(|tail| {
+                                        tail.chars().next().is_none_or(|c| !c.is_alphanumeric())
+                                    })
+                                })
+                                .unwrap_or_else(|| panic!("missing rendered {word:?}"))
+                                .1
+                        };
+                        let mut y_offset = None;
+                        for (left, right) in worddiff::word_list(original)
+                            .iter()
+                            .zip(worddiff::word_list(corrected))
+                        {
+                            let left = position(left);
+                            let right = position(&right);
+                            assert!(
+                                (left.x - right.x).abs() < 0.01,
+                                "card text drifted: {left:?} / {right:?}"
+                            );
+                            let expected = *y_offset.get_or_insert(right.y - left.y);
+                            assert!(
+                                (right.y - left.y - expected).abs() < 0.01,
+                                "cards wrapped at different columns"
+                            );
+                        }
+                    }
+                }
+            }
+        }
     }
 
     #[test]

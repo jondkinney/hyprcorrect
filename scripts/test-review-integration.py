@@ -184,6 +184,26 @@ class ReviewIntegration(AGENTS.Fixture):
         key(address, "Return")
         self.finish(child, b"13\0First.  next. tail\0")
 
+    def test_vim_edit_returns_real_text_without_alignment_padding(self):
+        child, address = self.start()
+        key(address, "e", "CTRL")
+        key(address, "w")
+        key(address, "i")
+        for letter in "very":
+            key(address, letter)
+        key(address, "space")
+        key(address, "Escape")
+        key(address, "Return")
+        self.finish(child, b"21\0First. the very next. tail\0")
+
+    def test_vim_deletion_does_not_copy_the_empty_original_column(self):
+        child, address = self.start()
+        key(address, "e", "CTRL")
+        key(address, "d")
+        key(address, "w")
+        key(address, "Return")
+        self.finish(child, b"12\0First. next. tail\0")
+
     def test_escalate_open_review_uses_original_range(self):
         child, address = self.start()
         key(address, "l", "CTRL ALT")
