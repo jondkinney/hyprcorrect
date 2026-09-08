@@ -1,4 +1,4 @@
-//! Chord recording from the keystroke capture loop.
+//! Explicit chord recording from the keyboard monitor.
 //!
 //! The prefs UI cannot reliably record chords through egui on Linux —
 //! egui-winit drops the Super modifier in its translation from
@@ -12,8 +12,7 @@
 //! This module is the bridge: capture threads check the shared
 //! [`ChordCaptureSlot`] on every key press; when the slot is armed
 //! (i.e. prefs has asked for a chord), the next non-modifier press is
-//! delivered to the slot's one-shot sender instead of going through
-//! the normal buffer path.
+//! delivered to the slot's one-shot sender. Ordinary typing is not recorded.
 //!
 //! Linux only. The corresponding Wayland-side capture for vernier
 //! lives in a different crate.
@@ -65,8 +64,7 @@ impl ChordCaptureSlot {
 
     /// Arm the slot and block (up to `timeout`) for the next chord
     /// string a capture thread sends. Cancels itself on timeout —
-    /// any later key press is delivered through the normal buffer
-    /// path again.
+    /// later key presses are no longer recorded.
     ///
     /// Only one caller may be armed at a time; concurrent arms
     /// replace the prior sender (the prior caller will receive a
@@ -99,8 +97,7 @@ impl ChordCaptureSlot {
     }
 
     /// Capture-thread side: if the slot is armed, take the sender,
-    /// deliver `chord`, and return `true` so the capture thread
-    /// suppresses the press from the normal buffer path. Returns
+    /// deliver `chord`, and return `true` to acknowledge the recording. Returns
     /// `false` (and leaves the slot alone) when not armed.
     pub fn try_emit(&self, chord: String) -> bool {
         let sender = {

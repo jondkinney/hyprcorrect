@@ -83,6 +83,12 @@ jobs:
             libwayland-dev \
             libdbus-1-dev \
             libsecret-1-dev \
+            zsh \
+            cmake \
+            fcitx5 \
+            fcitx5-modules-dev \
+            libfcitx5core-dev \
+            python3-gi \
             gnome-keyring \
             dbus-daemon
 
@@ -92,8 +98,23 @@ jobs:
       - name: cargo test
         run: cargo test --workspace --all-features
 
+      - name: Shell input integration (real Bash and Zsh prompts)
+        if: runner.os == 'Linux'
+        run: |
+          cargo build --locked -p hyprcorrect
+          python3 scripts/test-input-integration.py
+          PYTHONDONTWRITEBYTECODE=1 python3 scripts/test-agent-integration.py
+          PYTHONDONTWRITEBYTECODE=1 python3 packaging/omarchy/tests/setup_security.py
+
       - name: Persistent OS keychain (isolated service and daemon restart)
         if: runner.os == 'Linux'
         run: |
           cargo build --locked -p hyprcorrect-core --example keychain_probe
           PYTHONDONTWRITEBYTECODE=1 python3 scripts/test-keychain-integration.py
+
+      - name: Fcitx5 native bridge and real frontend protocol
+        if: runner.os == 'Linux'
+        run: |
+          cmake -S native/fcitx5 -B target/fcitx5 -DCMAKE_BUILD_TYPE=Release
+          cmake --build target/fcitx5 --parallel 2
+          PYTHONDONTWRITEBYTECODE=1 /usr/bin/python3 scripts/test-fcitx-input.py

@@ -1,0 +1,13 @@
+[Addon]
+Name=Hyprcorrect
+Comment=On-demand correction of editor-provided surrounding text
+Type=SharedLibrary
+Library=@HYPRCORRECT_FCITX_LIBRARY@
+Category=Module
+Version=@PROJECT_VERSION@
+OnDemand=False
+Configurable=False
+
+[Addon/Dependencies]
+0=core:5.1.0
+1=dbus

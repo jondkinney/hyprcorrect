@@ -1968,99 +1968,85 @@ impl PrefsApp {
         );
         ui.add_space(SETTING_BLOCK_SPACING);
 
-        field_label(ui, "Pause per backspace");
-        caption(
-            ui,
-            "After hyprcorrect dispatches the backspaces, it waits \
+        #[cfg(target_os = "macos")]
+        {
+            field_label(ui, "Pause per backspace");
+            caption(
+                ui,
+                "After hyprcorrect dispatches the backspaces, it waits \
              this long per backspace before typing the replacement. \
              That pause gives the focused app time to actually apply \
              the deletes through its own event loop — without it, \
              the typing burst can race ahead and leave a prefix of \
              the original on screen. Raise it if you see leftover \
              characters after a fix lands.",
-        );
-        ui.add_space(6.0);
-        let response =
-            kanso::widgets::Slider::new(&mut self.config.behavior.pause_per_backspace_ms, 0..=30)
-                .suffix(" ms")
-                .show(ui);
-        if response.changed() {
-            self.clear_status();
-        }
-        ui.add_space(6.0);
-        caption(
-            ui,
-            "8 ms is the default and works for most apps. Raise to \
+            );
+            ui.add_space(6.0);
+            let response = kanso::widgets::Slider::new(
+                &mut self.config.behavior.pause_per_backspace_ms,
+                0..=30,
+            )
+            .suffix(" ms")
+            .show(ui);
+            if response.changed() {
+                self.clear_status();
+            }
+            ui.add_space(6.0);
+            caption(
+                ui,
+                "8 ms is the default and works for most apps. Raise to \
              12–15 ms for slow apps like LibreOffice Writer that \
              need longer to drain a big backspace burst. Lower to \
              4 ms if your apps keep up cleanly — corrections will \
              feel snappier.",
-        );
-        ui.add_space(SETTING_BLOCK_SPACING);
+            );
+            ui.add_space(SETTING_BLOCK_SPACING);
 
-        field_label(ui, "Pause per character");
-        caption(
-            ui,
-            "While typing the replacement, hyprcorrect waits this long \
+            field_label(ui, "Pause per character");
+            caption(
+                ui,
+                "While typing the replacement, hyprcorrect waits this long \
              between each character. The companion to the pause above, \
              but for the typing phase instead of the deletion phase. \
              Raise it if a fast app drops or merges characters as the \
              correction is typed in.",
-        );
-        ui.add_space(6.0);
-        let response =
-            kanso::widgets::Slider::new(&mut self.config.behavior.pause_per_char_ms, 0..=30)
-                .suffix(" ms")
-                .show(ui);
-        if response.changed() {
-            self.clear_status();
-        }
-        ui.add_space(6.0);
-        caption(
-            ui,
-            "Defaults to 1 ms on macOS and 8 ms on Linux — both \
-             imperceptible. The macOS default is enough to keep Electron \
-             apps (Slack, VS Code, Discord) from dropping characters; \
-             Linux's wtype starts a touch higher for terminal reliability. \
+            );
+            ui.add_space(6.0);
+            let response =
+                kanso::widgets::Slider::new(&mut self.config.behavior.pause_per_char_ms, 0..=30)
+                    .suffix(" ms")
+                    .show(ui);
+            if response.changed() {
+                self.clear_status();
+            }
+            ui.add_space(6.0);
+            caption(
+                ui,
+                "Defaults to 1 ms on macOS, enough to keep Electron \
+             apps (Slack, VS Code, Discord) from dropping characters. \
              Raise it if an app still loses characters mid-correction, or \
              lower it toward 0 for the snappiest typing if your apps \
              keep up.",
-        );
-        ui.add_space(SETTING_BLOCK_SPACING);
+            );
+            ui.add_space(SETTING_BLOCK_SPACING);
+        }
 
-        field_label(ui, "Buffer reset keys");
+        field_label(ui, "Text around the cursor");
+        #[cfg(target_os = "linux")]
         caption(
             ui,
-            "When you press one of these keys, hyprcorrect clears the \
-             per-window typing buffer — necessary for keys that \
-             change the typing context (Enter submits, arrows \
-             scroll history, Delete edits text the daemon can't \
-             see). Disable a key to let the buffer survive across \
-             it, so a follow-up fix-word can still operate on \
-             already-typed text. Tab and Esc are off by default \
-             because they rarely change content.",
+            "Corrections read the actual text and cursor from supported shells, agents, \
+             and accessible text fields. Enable shell integration for Bash and Zsh prompts. \
+             Unsupported fields cannot be corrected. Changes to the source input cancel \
+             a pending replacement.",
         );
-        ui.add_space(8.0);
-        let mut any_changed = false;
-        let rk = &mut self.config.behavior.reset_keys;
-        for (label, slot) in [
-            ("Enter / Return", &mut rk.enter),
-            ("Tab", &mut rk.tab),
-            ("Escape", &mut rk.escape),
-            ("Up arrow", &mut rk.up),
-            ("Down arrow", &mut rk.down),
-            ("Page Up", &mut rk.page_up),
-            ("Page Down", &mut rk.page_down),
-            ("Delete (forward)", &mut rk.delete),
-            ("Insert", &mut rk.insert),
-        ] {
-            if ui.checkbox(slot, label).changed() {
-                any_changed = true;
-            }
-        }
-        if any_changed {
-            self.clear_status();
-        }
+        #[cfg(target_os = "macos")]
+        caption(
+            ui,
+            "The macOS typing buffer resets after navigation, clicks, paste, completion, \
+             and other changes it cannot track. A pending correction is cancelled \
+             if you change the source input.",
+        );
     }
 
     fn privacy_panel(&mut self, ui: &mut egui::Ui) {
@@ -2079,8 +2065,8 @@ impl PrefsApp {
         #[cfg(not(target_os = "macos"))]
         caption(
             ui,
-            "Apps in this list never have their keys buffered. Match is \
-             case-insensitive against the window class.",
+            "Desktop correction shortcuts do not read or edit apps in this list. \
+             Match is case-insensitive against the window class.",
         );
         ui.add_space(12.0);
 

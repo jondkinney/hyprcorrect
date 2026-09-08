@@ -122,7 +122,7 @@ BarWidget {
 
           Text {
             width: parent.width
-            text: hyprcorrect.paused ? "Keyboard capture is paused" : "Watching for correction shortcuts"
+            text: hyprcorrect.paused ? "Correction shortcuts are paused" : "Watching for correction shortcuts"
             textFormat: Text.PlainText
             color: root.popupForeground
             opacity: 0.62
@@ -134,7 +134,7 @@ BarWidget {
 
       Button {
         width: parent.width
-        text: hyprcorrect.paused ? "Resume keyboard capture" : "Pause keyboard capture"
+        text: hyprcorrect.paused ? "Resume correction shortcuts" : "Pause correction shortcuts"
         iconText: hyprcorrect.paused ? "󰐊" : "󰏤"
         foreground: root.popupForeground
         bordered: true
@@ -252,7 +252,7 @@ BarWidget {
 
       Text {
         width: parent.width
-        text: "API keys, provider endpoints, LanguageTool setup, hotkey recording, reset behavior, and app privacy stay in Preferences."
+        text: "API keys, provider endpoints, LanguageTool setup, hotkey recording, review behavior, and app privacy stay in Preferences."
         textFormat: Text.PlainText
         color: root.popupForeground
         opacity: 0.5

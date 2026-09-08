@@ -17,8 +17,9 @@
 //! signals, so focus has time to return to the source window first.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::mpsc::{Receiver, Sender};
-use std::time::Duration;
+use std::sync::mpsc::{Receiver, Sender, SyncSender};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use eframe::egui;
 use egui::text::{CCursor, CCursorRange, LayoutJob};
@@ -34,6 +35,48 @@ const MIN_WINDOW_WIDTH: f32 = 520.0;
 const FALLBACK_MAX_WIDTH: f32 = 1000.0;
 const MIN_WINDOW_HEIGHT: f32 = 240.0;
 const MAX_WINDOW_HEIGHT: f32 = 900.0;
+/// Explicit terminal reviews expire without applying after five minutes.
+pub const INPUT_REVIEW_TIMEOUT: Duration = Duration::from_secs(300);
+
+/// A direct review belongs to the invoking shell/editor transaction. It never
+/// shares the daemon's request file or asks it to synthesize a replacement.
+struct DirectReview {
+    commands: SyncSender<bool>,
+    updates: Receiver<ReviewRequest>,
+    result: Arc<Mutex<Option<String>>>,
+    deadline: Instant,
+}
+
+pub(crate) fn run_input(
+    request: ReviewRequest,
+    compute: impl Fn(bool) -> ReviewRequest + Send + 'static,
+) -> Result<Option<String>, String> {
+    let (commands, requests) = std::sync::mpsc::sync_channel(1);
+    let (updates, results) = std::sync::mpsc::sync_channel(1);
+    std::thread::spawn(move || {
+        while let Ok(escalate) = requests.recv() {
+            if updates.send(compute(escalate)).is_err() {
+                break;
+            }
+        }
+    });
+    commands
+        .send(false)
+        .map_err(|_| "review worker unavailable")?;
+    let result = Arc::new(Mutex::new(None));
+    let direct = DirectReview {
+        commands,
+        updates: results,
+        result: result.clone(),
+        deadline: Instant::now() + INPUT_REVIEW_TIMEOUT,
+    };
+    run_window(request, Some(direct))?;
+    let corrected = result
+        .lock()
+        .map_err(|_| "review result unavailable")?
+        .take();
+    Ok(corrected)
+}
 
 /// Run the review popup. Reads the pending review request from the
 /// runtime file; if there isn't one, returns immediately (the
@@ -48,6 +91,17 @@ pub(crate) fn run() {
             return;
         }
     };
+
+    if let Err(error) = run_window(request, None) {
+        eprintln!("hyprcorrect: {error}");
+    }
+}
+
+fn run_window(request: ReviewRequest, direct: Option<DirectReview>) -> Result<(), String> {
+    #[cfg(target_os = "linux")]
+    if let Err(error) = hyprcorrect_platform::linux::window_rules::install_review() {
+        eprintln!("hyprcorrect: review window placement failed: {error}");
+    }
 
     // Size to fit the whole popup up front — heading, both cards, and the
     // inline suggestion dropdown (now known: with deferred spawn the daemon
@@ -73,7 +127,7 @@ pub(crate) fn run() {
         vsync: false,
         ..Default::default()
     };
-    let _ = eframe::run_native(
+    eframe::run_native(
         "hyprcorrect — Review",
         options,
         Box::new(move |cc| {
@@ -84,9 +138,12 @@ pub(crate) fn run() {
                     ..Default::default()
                 },
             );
-            Ok(Box::new(ReviewApp::new(request)))
+            let mut app = ReviewApp::new(request);
+            app.direct = direct;
+            Ok(Box::new(app))
         }),
-    );
+    )
+    .map_err(|_| "could not open the review window".into())
 }
 
 /// Which editing surface is currently active.
@@ -108,6 +165,7 @@ struct VimSuggest {
 
 struct ReviewApp {
     request: ReviewRequest,
+    direct: Option<DirectReview>,
     /// `"apply"` or `"cancel"` once the user decides. `None` until
     /// the window closes (X-button close → cancel).
     decision: Option<&'static str>,
@@ -194,6 +252,7 @@ impl ReviewApp {
         let (def_tx, def_rx) = std::sync::mpsc::channel();
         let mut app = Self {
             request,
+            direct: None,
             decision: None,
             mode: EditMode::Word,
             segments: Vec::new(),
@@ -402,6 +461,9 @@ impl ReviewApp {
     /// file) and flip to `pending` so "Checking…" shows at once. Without a
     /// key, open Preferences → Providers directly so the user can add one.
     fn escalate_llm(&mut self) {
+        if !self.ready {
+            return;
+        }
         // No API key yet → take the user straight to where they add one.
         // Done here rather than via the daemon so it works even when the
         // daemon isn't around to handle the action.
@@ -409,12 +471,19 @@ impl ReviewApp {
             open_prefs_providers();
             return;
         }
+        if let Some(direct) = &self.direct {
+            if direct.commands.try_send(true).is_ok() {
+                self.ready = false;
+                self.reprocessing = true;
+            }
+            return;
+        }
         let mut req = self.request.clone();
         req.pending = true;
         let _ = runtime::write_review_request(&req);
         self.ready = false;
         self.reprocessing = true;
-        if let Err(e) = runtime::write_action("review-llm") {
+        if let Err(e) = runtime::write_action("review-escalate") {
             eprintln!("hyprcorrect: could not write review-llm action: {e}");
             return;
         }
@@ -1208,6 +1277,10 @@ impl ReviewApp {
 
 impl eframe::App for ReviewApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if self.decision.is_some() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            return;
+        }
         kanso::scroll::scroll_momentum(ctx);
         // Bring the review popup under the shared kanso theme — type scale,
         // spacing, solid scrollbar, corner radius (apply_styles) plus the
@@ -1218,11 +1291,30 @@ impl eframe::App for ReviewApp {
         ctx.style_mut(|style| kanso::theme::control_visuals(&mut style.visuals));
         // Fold in any online definition results that arrived since last frame.
         self.drain_definitions();
+        if let Some(direct) = &self.direct {
+            if Instant::now() >= direct.deadline {
+                self.cancel(ctx);
+                return;
+            }
+            match direct.updates.try_recv() {
+                Ok(req) => {
+                    self.request = req;
+                    self.load_review();
+                    self.reprocessing = false;
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.cancel(ctx);
+                    return;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            }
+            ctx.request_repaint_after(Duration::from_millis(120));
+        }
         // A daemon-initiated re-process (the review-llm chord) flips the
         // request file back to `pending`; notice it even while a finished
         // review is on screen, and drop into the "Checking…" view. Poll on
         // a timer so this is caught when the popup is otherwise idle.
-        if self.ready {
+        if self.direct.is_none() && self.ready {
             if let Ok(Some(req)) = runtime::read_review_request() {
                 if req.pending {
                     self.ready = false;
@@ -1235,19 +1327,20 @@ impl eframe::App for ReviewApp {
         // Still computing the correction: show "Checking…", poll for the
         // finished request, and bail out of the normal review UI.
         if !self.ready {
-            if let Ok(Some(req)) = runtime::read_review_request() {
-                if !req.pending {
-                    // An LLM re-process that found nothing must NOT slam the
-                    // popup shut mid-review — only the initial no-op closes.
-                    if !self.reprocessing && req.corrected == req.original {
-                        self.decision = Some("cancel");
-                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-                        return;
-                    }
-                    self.request = req;
-                    self.load_review();
-                    self.reprocessing = false;
+            if self.direct.is_none()
+                && let Ok(Some(req)) = runtime::read_review_request()
+                && !req.pending
+            {
+                // An LLM re-process that found nothing must NOT slam the
+                // popup shut mid-review — only the initial no-op closes.
+                if !self.reprocessing && req.corrected == req.original {
+                    self.decision = Some("cancel");
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    return;
                 }
+                self.request = req;
+                self.load_review();
+                self.reprocessing = false;
             }
             if !self.ready {
                 if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
@@ -1265,10 +1358,25 @@ impl eframe::App for ReviewApp {
             self.pending_focus = (!self.field_segments.is_empty()).then_some(0);
         }
 
+        // The desktop escalation chord is forwarded here after Hyprland has
+        // consumed the original keybinding. It works for both review owners.
+        if ctx.input_mut(|i| {
+            i.consume_key(egui::Modifiers::CTRL | egui::Modifiers::ALT, egui::Key::L)
+        }) {
+            self.escalate_llm();
+            return;
+        }
+
         // Input first — this may flip the mode (Ctrl+E) or decide.
         match self.mode {
             EditMode::Word => self.input_word(ctx),
             EditMode::Vim => self.input_vim(ctx),
+        }
+        // Apply commits edited text, which can have a different word count
+        // from the displayed column grid. Do not render that stale grid while
+        // the native window processes its asynchronous close request.
+        if self.decision.is_some() {
+            return;
         }
 
         // Action row, pinned to the bottom so it's always reachable.
@@ -1351,6 +1459,9 @@ impl eframe::App for ReviewApp {
         } else if do_llm {
             self.escalate_llm();
         }
+        if self.decision.is_some() {
+            return;
+        }
 
         egui::CentralPanel::default()
             .frame(
@@ -1371,6 +1482,14 @@ impl eframe::App for ReviewApp {
         // Default to cancel if the user closed via the X button or
         // window-close event without making a choice.
         let decision = self.decision.unwrap_or("cancel");
+        if let Some(direct) = &self.direct {
+            if decision == "apply"
+                && let Ok(mut result) = direct.result.lock()
+            {
+                *result = Some(self.request.corrected.clone());
+            }
+            return;
+        }
         // On apply, persist the (possibly edited) corrected sentence so
         // the daemon's apply handler emits what the user actually sees.
         // The backspace/delete counts in the request are keyed off the
@@ -2125,6 +2244,71 @@ mod tests {
         // The space (raw char 7) lands immediately after the last 'i'
         // (raw char 6) — no column padding is skipped before the caret.
         assert_eq!(map[7], map[6] + 1);
+    }
+
+    #[test]
+    fn applying_a_removed_word_does_not_render_the_old_alignment_while_closing() {
+        let request = ReviewRequest {
+            original: "teh next.".into(),
+            corrected: "the next.".into(),
+            trailing: String::new(),
+            chars_before_caret: 0,
+            chars_after_caret: 0,
+            window_address: String::new(),
+            suggestions: Vec::new(),
+            pending: true,
+            screen_width: 0.0,
+            screen_height: 0.0,
+            llm_available: false,
+            from_llm: false,
+        };
+        let mut app = ReviewApp::new(request);
+        app.pending_initial_vim = false;
+        app.def_source = hyprcorrect_core::DefinitionSource::Off;
+        app.request.pending = false;
+        app.load_review();
+        // Keep this review independent of the desktop daemon and its files.
+        let (commands, _requests) = std::sync::mpsc::sync_channel(1);
+        let (_updates, results) = std::sync::mpsc::sync_channel(1);
+        app.direct = Some(DirectReview {
+            commands,
+            updates: results,
+            result: Arc::new(Mutex::new(None)),
+            deadline: Instant::now() + INPUT_REVIEW_TIMEOUT,
+        });
+        let Segment::Field(word) = &mut app.segments[app.field_segments[0]] else {
+            panic!("expected an editable correction");
+        };
+        word.clear();
+
+        let ctx = egui::Context::default();
+        kanso::fonts::install(
+            &ctx,
+            &kanso::fonts::FontOptions {
+                shortcut_family: true,
+                ..Default::default()
+            },
+        );
+        let mut frame = eframe::Frame::_new_kittest();
+        let _ = ctx.run(
+            egui::RawInput {
+                events: vec![egui::Event::Key {
+                    key: egui::Key::Enter,
+                    physical_key: Some(egui::Key::Enter),
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+                ..Default::default()
+            },
+            |ctx| eframe::App::update(&mut app, ctx, &mut frame),
+        );
+        assert_eq!(app.decision, Some("apply"));
+        assert_eq!(app.request.corrected, " next.");
+        // Native close is asynchronous; another frame must also be harmless.
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            eframe::App::update(&mut app, ctx, &mut frame);
+        });
     }
 
     #[test]

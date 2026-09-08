@@ -4,6 +4,8 @@
 //! Each capability sits behind a common interface backed by a per-OS
 //! implementation. See the "Platform layer" section of `DESIGN.md`.
 
+#[cfg(target_os = "macos")]
+pub mod activity;
 #[cfg(target_os = "linux")]
 pub mod linux;
 #[cfg(target_os = "macos")]

@@ -17,7 +17,6 @@ depends=(
     'libsecret'
     'libxkbcommon'
     'wayland'
-    'wtype'
 )
 makedepends=(
     'cargo'
@@ -27,7 +26,7 @@ makedepends=(
 optdepends=(
     'gnome-keyring: persistent LLM credential storage (or another Secret Service provider)'
     'polkit: authenticate explicit Docker actions when the system socket is restricted'
-    'wl-clipboard: enables the clipboard / selection fallback when the keystroke buffer is empty'
+    'at-spi2-core: direct editing of supported desktop text fields'
 )
 provides=("$_pkgname=$pkgver")
 conflicts=("$_pkgname" "$_pkgname-bin")

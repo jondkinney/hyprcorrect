@@ -64,6 +64,20 @@ fn app_identity(app: &NSRunningApplication) -> String {
         .unwrap_or_else(|| "unknown".to_string())
 }
 
+pub fn query_active_window() -> Option<InitialFocus> {
+    super::app::run_on_main_sync(|| {
+        NSWorkspace::sharedWorkspace()
+            .frontmostApplication()
+            .map(|app| {
+                let id = app_identity(&app);
+                InitialFocus {
+                    address: id.clone(),
+                    class: id,
+                }
+            })
+    })
+}
+
 pub fn start() -> Result<(Option<InitialFocus>, Receiver<FocusEvent>), FocusError> {
     super::app::run_on_main_sync(
         || -> Result<(Option<InitialFocus>, Receiver<FocusEvent>), FocusError> {

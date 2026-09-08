@@ -1,20 +1,32 @@
 //! hyprcorrect — keyboard-driven desktop spelling and typo correction.
 //!
 //! Running `hyprcorrect` with no subcommand starts the daemon: it
-//! registers the trigger chord with Hyprland, captures keystrokes into
-//! a per-window keystroke buffer, subscribes to focus events so each
-//! window owns its own buffer, publishes a system-tray icon, and
-//! corrects the last typed word in place when the chord fires.
+//! registers the trigger chord with Hyprland, publishes a system-tray icon,
+//! and acquires actual editable text when a correction chord fires. Shell
+//! widgets can correct their own input without the daemon.
 //! See `DESIGN.md` at the repository root.
 
 #[cfg(target_os = "linux")]
 use clap::ValueEnum;
 use clap::{Parser, Subcommand};
 
+#[cfg(target_os = "linux")]
+mod accessibility;
+#[cfg(target_os = "linux")]
+mod agent_file;
+#[cfg(target_os = "linux")]
+mod desktop_input;
+#[cfg(target_os = "linux")]
+mod fcitx;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod input_cli;
+mod input_review;
+#[cfg(target_os = "linux")]
+mod paste;
+
 /// The per-OS platform backend. `crate::backend::{capture, emit, hotkey,
-/// focus, tray, chord_capture, clipboard}` resolve to the Linux or the
-/// macOS implementation; the shared daemon code below is identical across
-/// both — the whole point of milestone M2.
+/// focus, tray, chord_capture}` resolve to the Linux or macOS implementation.
+/// Linux uses editor-owned input; macOS retains its legacy capture backend.
 #[cfg(target_os = "linux")]
 use hyprcorrect_platform::linux as backend;
 #[cfg(target_os = "macos")]
@@ -30,11 +42,17 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Correct the last typed word in place, with no UI.
+    /// Correct an editor-owned input buffer, or print Bash/Zsh integration.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    Input {
+        #[command(subcommand)]
+        command: input_cli::InputCommand,
+    },
+    /// Correct the word before the cursor in place, with no UI.
     FixWord,
-    /// Correct the last typed sentence in place, with no UI.
+    /// Correct the sentence before the cursor in place, with no UI.
     FixSentence,
-    /// Open the suggestion popup for the recently typed text.
+    /// Open the suggestion popup for the text before the cursor.
     Review,
     /// Open the preferences window.
     Prefs,
@@ -66,7 +84,7 @@ enum ShellCommand {
         #[arg(action = clap::ArgAction::Set)]
         enabled: bool,
     },
-    /// Pause or resume keyboard capture.
+    /// Pause or resume desktop correction shortcuts.
     TogglePause,
     /// Publish one validated hotkey action and notify the running daemon.
     #[command(hide = true)]
@@ -116,6 +134,8 @@ fn main() {
         Some(Command::Review) => hyprcorrect_ui::run_review(),
         Some(Command::Prefs) => hyprcorrect_ui::run_preferences(),
         Some(Command::InstallDesktop) => run_install_desktop(),
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        Some(Command::Input { command }) => input_cli::run(command),
         #[cfg(target_os = "linux")]
         Some(Command::Shell { command }) => run_shell_command(command),
     }
@@ -269,12 +289,11 @@ fn run_install_desktop() {
     );
 }
 
-/// Run the background daemon: load config, register the trigger,
-/// capture keystrokes into per-window buffers, subscribe to focus
-/// events, publish the tray, and correct the focused window's last
-/// word on the chord.
+/// Register correction shortcuts, subscribe to window events, and publish
+/// the tray. Linux acquires editor-owned input when a shortcut fires.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn run_daemon() {
+    #[cfg(target_os = "macos")]
     use std::collections::HashMap;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -284,7 +303,9 @@ fn run_daemon() {
     #[cfg(target_os = "linux")]
     use crate::backend::companion;
     use crate::backend::{capture, chord_capture, focus, hotkey, tray};
-    use hyprcorrect_core::{Buffer, Chord, Config, OfflineProvider};
+    #[cfg(target_os = "macos")]
+    use hyprcorrect_core::Buffer;
+    use hyprcorrect_core::{Chord, Config, OfflineProvider};
 
     // Daemon singleton: the chord-capture socket is bound by the
     // running daemon. If we can connect, another daemon owns it —
@@ -305,13 +326,20 @@ fn run_daemon() {
         eprintln!("hyprcorrect: could not load config ({e}) — using defaults");
         Config::default()
     });
+    #[cfg(target_os = "linux")]
+    let mut current_config = initial_config.clone();
     let mut llm = build_llm(&initial_config);
     let mut languagetool = build_languagetool(&initial_config);
+    #[cfg(target_os = "macos")]
     let mut default_provider_id = initial_config.providers.default;
+    #[cfg(target_os = "macos")]
     let mut smart_provider_id = initial_config.providers.smart;
+    #[cfg(target_os = "macos")]
     let mut pause_per_backspace_ms = initial_config.behavior.pause_per_backspace_ms;
+    #[cfg(target_os = "macos")]
     let mut pause_per_char_ms = initial_config.behavior.pause_per_char_ms;
     let mut lt_fallback = initial_config.behavior.fallback_to_languagetool;
+    #[cfg(target_os = "macos")]
     capture::set_reset_keys(reset_key_config(&initial_config.behavior.reset_keys));
     let mut chord = match effective_chord(&initial_config) {
         Ok(c) => c,
@@ -323,15 +351,13 @@ fn run_daemon() {
     let mut sentence_chord = parse_optional_chord(&initial_config.hotkeys.fix_sentence);
     let mut review_chord = parse_optional_chord(&initial_config.hotkeys.review);
     let mut review_llm_chord = parse_optional_chord(&initial_config.hotkeys.review_llm);
+    #[cfg(target_os = "macos")]
     let mut blocklist = build_blocklist(&initial_config);
+    #[cfg(target_os = "macos")]
     let mut emoji_apps = build_emoji_apps(&initial_config);
     let paused = Arc::new(AtomicBool::new(false));
     #[cfg(target_os = "linux")]
     let companion_active = Arc::new(AtomicBool::new(false));
-
-    if let Err(e) = hyprcorrect_core::runtime::write_self_pid() {
-        eprintln!("hyprcorrect: could not write PID file ({e}) — prefs reload won't work");
-    }
 
     // On the first launch only, register the icon + applications-
     // catalog entry so a `cargo install`ed binary shows up in
@@ -368,6 +394,12 @@ fn run_daemon() {
             "hyprcorrect: could not start chord-capture listener ({e}) — prefs won't be able to record SUPER chords"
         );
     }
+    #[cfg(target_os = "linux")]
+    if let Err(e) = capture::start(chord_slot.clone()) {
+        eprintln!("hyprcorrect: {e}");
+        return;
+    }
+    #[cfg(target_os = "macos")]
     let key_rx = match capture::start(
         &active_chords(&chord, &sentence_chord, &review_chord, &review_llm_chord),
         chord_slot.clone(),
@@ -417,7 +449,7 @@ fn run_daemon() {
         eprintln!("hyprcorrect: review-llm bind failed: {e}");
         review_llm_chord = None;
     }
-    let (initial_window, focus_rx) = match focus::start() {
+    let (_initial_window, focus_rx) = match focus::start() {
         Ok(pair) => pair,
         Err(e) => {
             eprintln!("hyprcorrect: {e}");
@@ -461,6 +493,13 @@ fn run_daemon() {
         }
     };
 
+    // Persistent compositor bindings can fire during startup. Publish the PID
+    // only after handlers/listeners are installed: SIGUSR1 before registration
+    // has its default action (terminate), rather than queueing a correction.
+    if let Err(e) = hyprcorrect_core::runtime::write_self_pid() {
+        eprintln!("hyprcorrect: could not write PID file ({e}) — prefs reload won't work");
+    }
+
     println!(
         "hyprcorrect {} — running. Press {chord} to correct the last word; \
          quit from the tray menu.",
@@ -468,7 +507,8 @@ fn run_daemon() {
     );
 
     enum DaemonEvent {
-        Key(hyprcorrect_core::Key),
+        #[cfg(target_os = "macos")]
+        Key(hyprcorrect_platform::activity::CapturedKey),
         Signal(hotkey::HotkeyEvent),
         Focus(focus::FocusEvent),
         Tray(tray::TrayEvent),
@@ -476,9 +516,10 @@ fn run_daemon() {
         Companion(companion::CompanionEvent),
     }
 
-    // Merge all four sources into one channel so the main loop can
-    // process them in arrival order.
+    // Merge events into the main loop. Linux correction routing queries
+    // current focus directly, independently of queued window events.
     let (tx, rx) = mpsc::channel::<DaemonEvent>();
+    #[cfg(target_os = "macos")]
     {
         let tx = tx.clone();
         thread::spawn(move || {
@@ -532,12 +573,19 @@ fn run_daemon() {
     }
     drop(tx); // the forwarder threads now own all senders
 
+    #[cfg(target_os = "macos")]
     let mut buffers: HashMap<String, Buffer> = HashMap::new();
-    let mut current_address: Option<String> = initial_window.as_ref().map(|f| f.address.clone());
-    let mut current_blocked = initial_window
+    #[cfg(target_os = "macos")]
+    let mut last_sequence = 0;
+    let mut pending_review: Option<ReviewSource> = None;
+    #[cfg(target_os = "macos")]
+    let mut current_address: Option<String> = _initial_window.as_ref().map(|f| f.address.clone());
+    #[cfg(target_os = "macos")]
+    let mut current_blocked = _initial_window
         .as_ref()
         .is_some_and(|f| blocklist.contains(&f.class.to_ascii_lowercase()));
-    let mut current_emoji_app = initial_window
+    #[cfg(target_os = "macos")]
+    let mut current_emoji_app = _initial_window
         .as_ref()
         .is_some_and(|f| emoji_apps.contains(&f.class.to_ascii_lowercase()));
     #[cfg(target_os = "linux")]
@@ -545,7 +593,10 @@ fn run_daemon() {
 
     for event in rx {
         match event {
-            DaemonEvent::Key(key) => {
+            #[cfg(target_os = "macos")]
+            DaemonEvent::Key(event) => {
+                last_sequence = event.sequence;
+                let key = event.key;
                 if !paused.load(Ordering::Relaxed)
                     && !current_blocked
                     && let Some(addr) = current_address.as_deref()
@@ -553,25 +604,30 @@ fn run_daemon() {
                     let buf = buffers.entry(addr.to_string()).or_default();
                     feed_key(buf, key, current_emoji_app);
                 }
-                // Any keystroke that resets the buffer (Enter, Tab,
-                // Esc, …) also restores caret-buffer agreement, so
-                // the "buffer caret is suspect, scan the whole
-                // buffer" mode mouse clicks opted us into is no
-                // longer needed.
-                if matches!(key, hyprcorrect_core::Key::Reset(_)) {
-                    capture::caret_suspect_flag().store(false, Ordering::Relaxed);
-                }
             }
             DaemonEvent::Signal(hotkey::HotkeyEvent::Trigger) => {
                 let action = hyprcorrect_core::runtime::read_action();
                 match action.as_str() {
                     "review-apply" => {
-                        apply_review(&mut buffers, pause_per_backspace_ms, pause_per_char_ms)
+                        #[cfg(target_os = "linux")]
+                        apply_accessible_review(pending_review.take());
+                        #[cfg(target_os = "macos")]
+                        apply_review(
+                            &mut buffers,
+                            pending_review.take(),
+                            last_sequence,
+                            pause_per_backspace_ms,
+                            pause_per_char_ms,
+                        );
                     }
                     "review-cancel" => {
+                        pending_review = None;
                         hyprcorrect_core::runtime::clear_review();
                     }
                     "toggle-pause" => {
+                        #[cfg(target_os = "macos")]
+                        buffers.clear();
+                        pending_review = None;
                         let was_paused = paused.fetch_xor(true, Ordering::Relaxed);
                         tray_handle.refresh();
                         eprintln!(
@@ -584,30 +640,72 @@ fn run_daemon() {
                     // LLM configured, open Preferences so the user can add
                     // one). Operates on the review file, not the buffer —
                     // the focused window is the popup, not the source.
-                    "review-llm" => reprocess_review_with_llm(
+                    "review-escalate" => reprocess_review_with_llm(
                         llm.as_ref(),
                         languagetool.as_ref(),
                         &provider,
                         lt_fallback,
                     ),
                     _ => {
+                        #[cfg(target_os = "linux")]
+                        if !paused.load(Ordering::Relaxed) {
+                            correct_focused_input(
+                                &action,
+                                &current_config,
+                                &provider,
+                                llm.as_ref(),
+                                languagetool.as_ref(),
+                                &mut pending_review,
+                            );
+                        }
+                        #[cfg(target_os = "macos")]
+                        if action == "review-llm" {
+                            reprocess_review_with_llm(
+                                llm.as_ref(),
+                                languagetool.as_ref(),
+                                &provider,
+                                lt_fallback,
+                            );
+                            continue;
+                        }
+                        #[cfg(target_os = "macos")]
                         if !paused.load(Ordering::Relaxed)
                             && !current_blocked
                             && let Some(addr) = current_address.as_deref()
-                            && let Some(buffer) = buffers.get_mut(addr)
                         {
+                            let buffer = buffers.entry(addr.to_owned()).or_default();
+                            let guard = InputGuard {
+                                address: addr.to_owned(),
+                                sequence: last_sequence,
+                            };
+                            if !guard.ready() {
+                                notify_stale_input();
+                                continue;
+                            }
                             match action.as_str() {
-                                "review" => start_review(
-                                    addr,
-                                    buffer,
-                                    &provider,
-                                    smart_provider_id,
-                                    llm.as_ref(),
-                                    languagetool.as_ref(),
-                                    lt_fallback,
-                                ),
+                                "review" | "review-llm" => {
+                                    pending_review = Some(ReviewSource::Tracked {
+                                        address: addr.to_owned(),
+                                        revision: buffer.revision(),
+                                    });
+                                    hyprcorrect_core::runtime::clear_review();
+                                    start_review(
+                                        addr,
+                                        buffer,
+                                        &provider,
+                                        if action == "review-llm" {
+                                            hyprcorrect_core::ProviderId::Llm
+                                        } else {
+                                            smart_provider_id
+                                        },
+                                        llm.as_ref(),
+                                        languagetool.as_ref(),
+                                        lt_fallback,
+                                    );
+                                }
                                 "sentence" => fix_last_sentence(
                                     buffer,
+                                    &guard,
                                     &provider,
                                     smart_provider_id,
                                     llm.as_ref(),
@@ -618,6 +716,7 @@ fn run_daemon() {
                                 ),
                                 _ => fix_last_word(
                                     buffer,
+                                    &guard,
                                     default_provider_id,
                                     llm.as_ref(),
                                     languagetool.as_ref(),
@@ -631,90 +730,95 @@ fn run_daemon() {
                     }
                 }
             }
-            DaemonEvent::Signal(hotkey::HotkeyEvent::Reload) => {
-                match Config::load() {
-                    Ok(new_config) => match effective_chord(&new_config) {
-                        Ok(new_chord) => {
-                            if new_chord != chord {
-                                let _ = hotkey::uninstall_bind(&chord);
-                                eprintln!(
-                                    "hyprcorrect: trigger chord changed: {chord} → {new_chord}"
-                                );
-                                chord = new_chord;
-                            }
-                            if let Err(e) = hotkey::install_bind(&chord, "word") {
-                                eprintln!("hyprcorrect: rebind failed: {e}");
-                            }
-                            let new_sentence_chord =
-                                parse_optional_chord(&new_config.hotkeys.fix_sentence);
-                            if let Some(ref old) = sentence_chord
-                                && new_sentence_chord.as_ref() != Some(old)
-                            {
-                                let _ = hotkey::uninstall_bind(old);
-                            }
-                            if let Some(ref sc) = new_sentence_chord
-                                && let Err(e) = hotkey::install_bind(sc, "sentence")
-                            {
-                                eprintln!("hyprcorrect: sentence rebind failed: {e}");
-                            }
-                            sentence_chord = new_sentence_chord;
+            DaemonEvent::Signal(hotkey::HotkeyEvent::Reload) => match Config::load() {
+                Ok(new_config) => match effective_chord(&new_config) {
+                    Ok(new_chord) => {
+                        if new_chord != chord {
+                            let _ = hotkey::uninstall_bind(&chord);
+                            eprintln!("hyprcorrect: trigger chord changed: {chord} → {new_chord}");
+                            chord = new_chord;
+                        }
+                        if let Err(e) = hotkey::install_bind(&chord, "word") {
+                            eprintln!("hyprcorrect: rebind failed: {e}");
+                        }
+                        let new_sentence_chord =
+                            parse_optional_chord(&new_config.hotkeys.fix_sentence);
+                        if let Some(ref old) = sentence_chord
+                            && new_sentence_chord.as_ref() != Some(old)
+                        {
+                            let _ = hotkey::uninstall_bind(old);
+                        }
+                        if let Some(ref sc) = new_sentence_chord
+                            && let Err(e) = hotkey::install_bind(sc, "sentence")
+                        {
+                            eprintln!("hyprcorrect: sentence rebind failed: {e}");
+                        }
+                        sentence_chord = new_sentence_chord;
 
-                            let new_review_chord = parse_optional_chord(&new_config.hotkeys.review);
-                            if let Some(ref old) = review_chord
-                                && new_review_chord.as_ref() != Some(old)
-                            {
-                                let _ = hotkey::uninstall_bind(old);
-                            }
-                            if let Some(ref rc) = new_review_chord
-                                && let Err(e) = hotkey::install_bind(rc, "review")
-                            {
-                                eprintln!("hyprcorrect: review rebind failed: {e}");
-                            }
-                            review_chord = new_review_chord;
+                        let new_review_chord = parse_optional_chord(&new_config.hotkeys.review);
+                        if let Some(ref old) = review_chord
+                            && new_review_chord.as_ref() != Some(old)
+                        {
+                            let _ = hotkey::uninstall_bind(old);
+                        }
+                        if let Some(ref rc) = new_review_chord
+                            && let Err(e) = hotkey::install_bind(rc, "review")
+                        {
+                            eprintln!("hyprcorrect: review rebind failed: {e}");
+                        }
+                        review_chord = new_review_chord;
 
-                            let new_review_llm_chord =
-                                parse_optional_chord(&new_config.hotkeys.review_llm);
-                            if let Some(ref old) = review_llm_chord
-                                && new_review_llm_chord.as_ref() != Some(old)
-                            {
-                                let _ = hotkey::uninstall_bind(old);
-                            }
-                            if let Some(ref lc) = new_review_llm_chord
-                                && let Err(e) = hotkey::install_bind(lc, "review-llm")
-                            {
-                                eprintln!("hyprcorrect: review-llm rebind failed: {e}");
-                            }
-                            review_llm_chord = new_review_llm_chord;
+                        let new_review_llm_chord =
+                            parse_optional_chord(&new_config.hotkeys.review_llm);
+                        if let Some(ref old) = review_llm_chord
+                            && new_review_llm_chord.as_ref() != Some(old)
+                        {
+                            let _ = hotkey::uninstall_bind(old);
+                        }
+                        if let Some(ref lc) = new_review_llm_chord
+                            && let Err(e) = hotkey::install_bind(lc, "review-llm")
+                        {
+                            eprintln!("hyprcorrect: review-llm rebind failed: {e}");
+                        }
+                        review_llm_chord = new_review_llm_chord;
 
+                        #[cfg(target_os = "linux")]
+                        {
+                            current_config = new_config.clone();
+                        }
+                        #[cfg(target_os = "macos")]
+                        {
                             blocklist = build_blocklist(&new_config);
                             emoji_apps = build_emoji_apps(&new_config);
-                            // `current_blocked`/`current_emoji_app` refresh on
-                            // the next focus event (matches the blocklist's
-                            // existing reload behavior); the user refocuses the
-                            // chat app to test, which re-evaluates both.
-                            llm = build_llm(&new_config);
-                            languagetool = build_languagetool(&new_config);
+                            let active = backend::focus::query_active_window();
+                            current_blocked = active
+                                .as_ref()
+                                .is_none_or(|f| blocklist.contains(&f.class.to_ascii_lowercase()));
+                            current_emoji_app = active.as_ref().is_some_and(|f| {
+                                emoji_apps.contains(&f.class.to_ascii_lowercase())
+                            });
+                            buffers.clear();
                             default_provider_id = new_config.providers.default;
                             smart_provider_id = new_config.providers.smart;
                             pause_per_backspace_ms = new_config.behavior.pause_per_backspace_ms;
                             pause_per_char_ms = new_config.behavior.pause_per_char_ms;
-                            lt_fallback = new_config.behavior.fallback_to_languagetool;
                             capture::set_reset_keys(reset_key_config(
                                 &new_config.behavior.reset_keys,
                             ));
-                            eprintln!("hyprcorrect: config reloaded");
                         }
-                        Err(e) => {
-                            eprintln!("hyprcorrect: bad chord in new config ({e}) — kept old");
-                        }
-                    },
-                    Err(e) => eprintln!("hyprcorrect: reload failed: {e}"),
-                }
-                // Capture's stale TriggerSpec doesn't matter — Hyprland
-                // intercepts the chord and capture never sees the new
-                // key under the chord. A full restart is only needed
-                // if other capture-time settings change later.
-            }
+                        pending_review = None;
+                        hyprcorrect_core::runtime::clear_review();
+                        llm = build_llm(&new_config);
+                        languagetool = build_languagetool(&new_config);
+                        lt_fallback = new_config.behavior.fallback_to_languagetool;
+                        eprintln!("hyprcorrect: config reloaded");
+                    }
+                    Err(e) => {
+                        eprintln!("hyprcorrect: bad chord in new config ({e}) — kept old");
+                    }
+                },
+                Err(e) => eprintln!("hyprcorrect: reload failed: {e}"),
+            },
             DaemonEvent::Signal(hotkey::HotkeyEvent::Release) => {
                 // Prefs is recording — let Hyprland deliver the chord
                 // to the prefs window. We re-install on Reload.
@@ -731,14 +835,43 @@ fn run_daemon() {
                 eprintln!("hyprcorrect: trigger released for capture");
             }
             DaemonEvent::Signal(hotkey::HotkeyEvent::Shutdown) => break,
+            #[cfg(target_os = "linux")]
+            DaemonEvent::Focus(focus::FocusEvent::Focused { .. }) => {}
+            #[cfg(target_os = "macos")]
             DaemonEvent::Focus(focus::FocusEvent::Focused { address, class }) => {
                 let class_lc = class.to_ascii_lowercase();
                 current_blocked = blocklist.contains(&class_lc);
                 current_emoji_app = emoji_apps.contains(&class_lc);
+                // Preserve tracked input only while the closing popup has
+                // explicitly requested apply. Clicking back into the source
+                // while review remains open invalidates it like any refocus.
+                let review_return = matches!(
+                    pending_review.as_ref(),
+                    Some(ReviewSource::Tracked { address: origin, .. }) if origin == &address
+                ) && hyprcorrect_core::runtime::read_action() == "review-apply";
+                if !review_return {
+                    buffers.entry(address.clone()).or_default().clear();
+                }
                 current_address = Some(address);
             }
             DaemonEvent::Focus(focus::FocusEvent::Closed { address }) => {
+                #[cfg(target_os = "macos")]
                 buffers.remove(&address);
+                let review_closed = pending_review.as_ref().is_some_and(|source| match source {
+                    #[cfg(target_os = "macos")]
+                    ReviewSource::Tracked {
+                        address: origin, ..
+                    } => origin == &address,
+                    #[cfg(target_os = "linux")]
+                    ReviewSource::Accessible {
+                        address: origin, ..
+                    } => origin == &address,
+                });
+                if review_closed {
+                    pending_review = None;
+                    hyprcorrect_core::runtime::clear_review();
+                }
+                #[cfg(target_os = "macos")]
                 if current_address.as_deref() == Some(address.as_str()) {
                     current_address = None;
                     current_blocked = false;
@@ -746,6 +879,9 @@ fn run_daemon() {
                 }
             }
             DaemonEvent::Tray(tray::TrayEvent::TogglePause) => {
+                #[cfg(target_os = "macos")]
+                buffers.clear();
+                pending_review = None;
                 let was_paused = paused.fetch_xor(true, Ordering::Relaxed);
                 tray_handle.refresh();
                 eprintln!(
@@ -818,7 +954,7 @@ fn build_blocklist(config: &hyprcorrect_core::Config) -> std::collections::HashS
 /// Discord, …) — in these the daemon commits an emoji-autocomplete
 /// confirmation into the buffer instead of letting it reset. See
 /// [`hyprcorrect_core::Buffer::accept_emoji_shortcode`].
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(target_os = "macos")]
 fn build_emoji_apps(config: &hyprcorrect_core::Config) -> std::collections::HashSet<String> {
     config
         .behavior
@@ -834,9 +970,21 @@ fn build_emoji_apps(config: &hyprcorrect_core::Config) -> std::collections::Hash
 /// the caret is the user driving the emoji autocomplete — not ending a
 /// sentence — so we commit or preserve the shortcode rather than wiping
 /// the buffer. Everywhere else this is just `buf.push(key)`.
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(target_os = "macos")]
 fn feed_key(buf: &mut hyprcorrect_core::Buffer, key: hyprcorrect_core::Key, emoji_app: bool) {
     use hyprcorrect_core::{Key, ResetKind};
+    if matches!(
+        key,
+        Key::MoveLeft
+            | Key::MoveRight
+            | Key::WordLeft
+            | Key::WordRight
+            | Key::LineStart
+            | Key::LineEnd
+    ) {
+        buf.clear();
+        return;
+    }
     if let Key::Reset(kind) = key
         && emoji_app
         && buf.has_emoji_shortcode_tail()
@@ -871,19 +1019,213 @@ fn feed_key(buf: &mut hyprcorrect_core::Buffer, key: hyprcorrect_core::Key, emoj
 /// intentionally separate types — the config one is serializable /
 /// versioned for TOML; the capture one is the runtime view the
 /// classifier reads on every keystroke.
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-fn reset_key_config(rk: &hyprcorrect_core::ResetKeys) -> crate::backend::capture::ResetKeyConfig {
+#[cfg(target_os = "macos")]
+fn reset_key_config(_rk: &hyprcorrect_core::ResetKeys) -> crate::backend::capture::ResetKeyConfig {
+    // Accept legacy config files, but context-changing input must always
+    // invalidate the fallback. Direct readers reacquire the actual text.
     crate::backend::capture::ResetKeyConfig {
-        enter: rk.enter,
-        tab: rk.tab,
-        escape: rk.escape,
-        up: rk.up,
-        down: rk.down,
-        page_up: rk.page_up,
-        page_down: rk.page_down,
-        delete: rk.delete,
-        insert: rk.insert,
+        enter: true,
+        tab: true,
+        escape: true,
+        up: true,
+        down: true,
+        page_up: true,
+        page_down: true,
+        delete: true,
+        insert: true,
     }
+}
+
+#[cfg(target_os = "macos")]
+struct InputGuard {
+    address: String,
+    sequence: u64,
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+enum ReviewSource {
+    #[cfg(target_os = "macos")]
+    Tracked { address: String, revision: u64 },
+    #[cfg(target_os = "linux")]
+    Accessible {
+        address: String,
+        target: hyprcorrect_core::input::Target,
+        session: desktop_input::Session,
+    },
+}
+
+#[cfg(target_os = "macos")]
+impl InputGuard {
+    fn ready(&self) -> bool {
+        crate::backend::capture::wait_mods_clear(std::time::Duration::from_millis(500))
+            && crate::backend::focus::query_active_window()
+                .is_some_and(|focus| focus.address == self.address)
+            && hyprcorrect_platform::activity::sequence() == self.sequence
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn notify_stale_input() {
+    notify_info(
+        "Correction cancelled",
+        "The input position could not be verified. Use direct shell correction for existing terminal text.",
+    );
+}
+
+#[cfg(target_os = "linux")]
+fn correct_focused_input(
+    action: &str,
+    config: &hyprcorrect_core::Config,
+    provider: &hyprcorrect_core::OfflineProvider,
+    llm: Option<&hyprcorrect_core::LlmProvider>,
+    languagetool: Option<&hyprcorrect_core::LanguageToolProvider>,
+    pending_review: &mut Option<ReviewSource>,
+) {
+    use hyprcorrect_core::input::Action;
+    let requested = match action {
+        "" | "word" => Action::Word,
+        "sentence" => Action::Sentence,
+        "review" => Action::Review,
+        "review-llm" => Action::ReviewLlm,
+        _ => return,
+    };
+    // Window events can still be queued when a hotkey arrives. Acquire the
+    // actual focus now; terminal widgets acquire their own draft on receipt.
+    let Some(focus) = backend::focus::query_active_window() else {
+        notify_warning(
+            "Correction unavailable",
+            "There is no focused input window.",
+        );
+        return;
+    };
+    if build_blocklist(config).contains(&focus.class.to_ascii_lowercase()) {
+        return;
+    }
+    if focus.is_terminal
+        || terminal_input_class(&focus.class)
+        || (requested == Action::ReviewLlm && focus.class == "hyprcorrect-review")
+    {
+        if let Err(error) = backend::emit::request_input_action(requested, &focus.address) {
+            notify_warning("Correction unavailable", &error.to_string());
+        }
+        return;
+    }
+    if let Err(error) = backend::emit::wait_for_input_focus(&focus.address) {
+        notify_warning("Correction cancelled", &error.to_string());
+        return;
+    }
+    // Fcitx may cache text/carets between toolkit updates. It is a writer only
+    // after a live accessible field validates that context; never use that
+    // cache as an unconditional desktop input fallback.
+    let Some(session) =
+        desktop_input::Session::acquire(desktop_input::Kind::Accessibility, focus.pid)
+    else {
+        notify_info(
+            "Input not supported",
+            "This field does not expose editable text. Use a supported shell, agent, or accessible text field.",
+        );
+        return;
+    };
+    let boundary = requested.boundary();
+    let Some(target) = session.snapshot.target(boundary) else {
+        notify_info(
+            "Nothing to correct",
+            "There is no editable text before the cursor to correct.",
+        );
+        return;
+    };
+    if requested.is_review() {
+        let prefix = &session.snapshot.text[..session.snapshot.cursor];
+        let acquired = hyprcorrect_core::Buffer::from_text(prefix.into(), prefix.len())
+            .expect("validated input");
+        *pending_review = Some(ReviewSource::Accessible {
+            address: focus.address.clone(),
+            target,
+            session,
+        });
+        hyprcorrect_core::runtime::clear_review();
+        start_review(
+            &focus.address,
+            &acquired,
+            provider,
+            if requested == Action::ReviewLlm {
+                hyprcorrect_core::ProviderId::Llm
+            } else {
+                config.providers.smart
+            },
+            llm,
+            languagetool,
+            config.behavior.fallback_to_languagetool,
+        );
+    } else {
+        let corrected =
+            input_cli::correct_target(&target, boundary, config, provider, llm, languagetool);
+        if corrected != target.original() {
+            let result = backend::emit::wait_for_input_focus(&focus.address)
+                .map_err(|e| e.to_string())
+                .and_then(|()| target.replace(&session.snapshot, &corrected))
+                // The helper re-reads text, cursor, selection and focus from
+                // the same accessible object before making the replacement.
+                .and_then(|desired| session.apply(&desired));
+            if let Err(error) = result {
+                notify_warning("Correction cancelled", &error);
+            } else {
+                notify_info("Corrected", &corrected);
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn apply_accessible_review(origin: Option<ReviewSource>) {
+    use hyprcorrect_core::runtime::{clear_review, read_review_request};
+    let Some(ReviewSource::Accessible {
+        address,
+        target,
+        session,
+    }) = origin
+    else {
+        clear_review();
+        return;
+    };
+    let Ok(Some(req)) = read_review_request() else {
+        clear_review();
+        return;
+    };
+    if req.window_address != address || req.original != target.original() || req.pending {
+        notify_warning(
+            "Correction cancelled",
+            "The review no longer matches the original input.",
+        );
+    } else {
+        let result = backend::emit::wait_for_input_focus(&address)
+            .map_err(|e| e.to_string())
+            .and_then(|()| target.replace(&session.snapshot, &req.corrected))
+            .and_then(|desired| session.apply(&desired));
+        if let Err(error) = result {
+            notify_warning("Correction cancelled", &error);
+        }
+    }
+    clear_review();
+}
+
+#[cfg(target_os = "linux")]
+fn terminal_input_class(class: &str) -> bool {
+    matches!(
+        class.to_ascii_lowercase().as_str(),
+        "com.mitchellh.ghostty"
+            | "ghostty"
+            | "foot"
+            | "footclient"
+            | "alacritty"
+            | "kitty"
+            | "org.wezfurlong.wezterm"
+            | "wezterm"
+            | "org.kde.konsole"
+            | "konsole"
+            | "org.gnome.terminal"
+            | "gnome-terminal-server"
+    )
 }
 
 /// Launch `hyprcorrect prefs` as a detached subprocess (no stdio).
@@ -929,7 +1271,7 @@ fn spawn_prefs_window_section(section: Option<&str>) {
 /// Collect every action chord into a single slice for `capture::start`'s
 /// suppression list. Chords that aren't bound (sentence/review unbound)
 /// don't show up.
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(target_os = "macos")]
 fn active_chords(
     word: &hyprcorrect_core::Chord,
     sentence: &Option<hyprcorrect_core::Chord>,
@@ -958,23 +1300,13 @@ fn parse_optional_chord(raw: &str) -> Option<hyprcorrect_core::Chord> {
     }
 }
 
-/// Correct the buffer's last word in place. Routes through the
-/// configured default provider: Spellbook for fast offline lookups,
-/// LLM when the user wants context-aware fixes (homophones, typos
-/// that depend on the surrounding sentence). When the buffer has
-/// nothing to work with (focus moved, caret-moving key, paste, …)
-/// we fall back to the clipboard path. Per `DESIGN.md`'s secondary
-/// mode.
-///
-/// If the picked word (`word_at_caret`) comes back fine from the
-/// provider, the search widens to nearby words within ~30 chars
-/// of the caret — this covers the common case where a held arrow
-/// or a mouse click has drifted the buffer caret a few chars from
-/// the visible cursor.
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+/// Correct only the observed text immediately before the caret. An unknown
+/// position, queued input or a focus change cancels this fallback.
+#[cfg(target_os = "macos")]
 #[allow(clippy::too_many_arguments)] // provider-routing + emit-timing context
 fn fix_last_word(
     buffer: &mut hyprcorrect_core::Buffer,
+    guard: &InputGuard,
     default: hyprcorrect_core::ProviderId,
     llm: Option<&hyprcorrect_core::LlmProvider>,
     languagetool: Option<&hyprcorrect_core::LanguageToolProvider>,
@@ -983,32 +1315,12 @@ fn fix_last_word(
     pause_per_char_ms: u32,
     lt_fallback: bool,
 ) {
-    use std::sync::atomic::Ordering;
-
     use crate::backend::emit;
-
     let Some(at) = buffer.word_at_caret() else {
-        // The clipboard fallback (select-previous-word via Ctrl+Shift+Left)
-        // is only safe when the buffer is genuinely *empty* — i.e. focus
-        // moved to a window we didn't just type in. When the buffer is
-        // non-empty but simply has no word at the caret — the caret sits
-        // right after an emoji or other punctuation (e.g. Slack having
-        // rendered a typed `:crazy:` shortcode as a single emoji glyph) —
-        // letting the fallback fire would have it select and overwrite
-        // whatever real text sits next to the emoji, corrupting the field.
-        // In that case there's simply no word to fix: do nothing.
-        if buffer.is_empty() {
-            eprintln!("hyprcorrect: word-fix — empty buffer, trying clipboard fallback");
-            fix_via_clipboard(provider);
-        } else {
-            eprintln!(
-                "hyprcorrect: word-fix — no word at the caret (only punctuation/emoji); nothing to correct"
-            );
-            notify_info(
-                "Nothing to correct",
-                "There's no word at the cursor — only punctuation or an emoji.",
-            );
-        }
+        notify_info(
+            "Text unavailable",
+            "Use shell integration for existing terminal text, or type a new word before correcting.",
+        );
         return;
     };
     eprintln!(
@@ -1042,44 +1354,52 @@ fn fix_last_word(
         );
         return;
     }
-    let word_chars = plan.original.chars().count();
-    // Compute chars from end-of-line to end of target word. End-
-    // anchored emit dodges the held-arrow caret-drift trap the
-    // direct-offset path falls into.
-    let chars_from_end = buffer.text()[plan.byte_end..].chars().count();
-    eprintln!(
-        "hyprcorrect: word-fix emit — chars_from_end={chars_from_end}, backspace {word_chars} chars, insert {:?}",
-        plan.fix
+    // This fallback can replace only the observed suffix immediately before
+    // the caret. Never navigate to a guessed End position or a nearby word.
+    if plan.byte_end != buffer.caret() - at.trailing.len()
+        || plan.byte_start + at.word.len() != plan.byte_end
+        || plan.original != at.word
+    {
+        return;
+    }
+    let original = &buffer.text()[plan.byte_start..buffer.caret()];
+    if !original.is_ascii() || !guard.ready() {
+        notify_stale_input();
+        return;
+    }
+    let insert = format!(
+        "{}{}",
+        plan.fix,
+        &buffer.text()[plan.byte_end..buffer.caret()]
     );
-    // Lock focus to the (already-focused) target window for the emit so a mouse
-    // move can't divert keystrokes mid-retype. Restored when `_lock` drops.
+    let backspaces = original.len();
     let _lock = FocusLock::engage();
-    match emit::anchored_replace_with_delay(
-        chars_from_end,
-        word_chars,
-        &plan.fix,
+    if !guard.ready() {
+        notify_stale_input();
+        return;
+    }
+    match emit::replace_with_delay(
+        backspaces,
+        &insert,
         pause_per_backspace_ms,
         pause_per_char_ms,
     ) {
         Ok(()) => {
-            buffer.apply_at_word(plan.byte_start, plan.byte_end, &plan.fix);
-            // The fix landed; the buffer's caret now agrees with
-            // the on-screen cursor (both at end of `plan.fix`),
-            // so a click-driven "scan the whole buffer" flag is
-            // no longer warranted.
-            crate::backend::capture::caret_suspect_flag().store(false, Ordering::Relaxed);
+            buffer.apply(backspaces, &insert);
             notify_info(
                 &format!("Corrected ({})", provider_label(plan.provider)),
                 &format!("{} → \"{}\"", plan.label, plan.fix),
             );
         }
-        Err(e) => eprintln!("hyprcorrect: {e}"),
+        Err(e) => {
+            buffer.clear();
+            eprintln!("hyprcorrect: {e}");
+        }
     }
 }
 
-/// Where in the buffer to land an edit and what to type. Built by
-/// [`pick_word_fix`]; consumed by [`fix_last_word`] to drive the
-/// emit + buffer-apply pair.
+/// Exact word range and provider result, shared by direct input adapters
+/// and the macOS legacy correction path.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 struct WordFixPlan {
     /// The original word being replaced (for the toast and so the
@@ -1090,39 +1410,21 @@ struct WordFixPlan {
     /// Byte start of the original word in the buffer's text.
     byte_start: usize,
     /// Byte end (exclusive) of the original word in the buffer —
-    /// the emit converts this to "chars from end-of-line" and
-    /// uses `End`+`Left` to land the cursor reliably.
+    /// the emit uses this to preserve the suffix before the actual caret.
     byte_end: usize,
-    /// Toast label — for the primary pick this is the
-    /// caret-bracketed original (e.g., `"spa[g]heti"`); for a
-    /// nearby pick it's the plain word.
+    /// Toast label for the caret word.
+    #[cfg(target_os = "macos")]
     label: String,
     /// Which provider actually produced `fix`. Set at the call site
     /// inside [`pick_word_fix`] so fallback paths (e.g. LLM error →
     /// spellbook) report the provider that *succeeded*, not the
     /// configured default. Surfaced in the success toast.
+    #[cfg(target_os = "macos")]
     provider: hyprcorrect_core::ProviderId,
 }
 
-/// How far (in chars) from the caret to consider "nearby" when
-/// the primary word comes back fine. Tuned so a held arrow that
-/// over-or-undershoots by a word or two still lands a fix, but
-/// we don't go fishing for typos halfway across the buffer.
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-const NEARBY_WORD_MAX_CHARS: i32 = 30;
-
-/// Build a [`WordFixPlan`] for the word the user wants fixed.
-/// First tries the primary pick (`word_at_caret`) through the
-/// configured provider. If that comes back fine, widens to
-/// nearby words around the caret — within
-/// [`NEARBY_WORD_MAX_CHARS`] by default, or the entire buffer
-/// when [`capture::caret_suspect_flag`] is set (a recent mouse
-/// click means the buffer caret may be far from the visible
-/// cursor). On an LLM miss, falls back to LanguageTool when
-/// `lt_fallback` is set and a server is configured, otherwise
-/// straight to Spellbook — so the chord never silently no-ops.
-/// Returns `None` after firing the "nothing to do" toast and
-/// logging — callers exit without emitting.
+/// Build a plan for the exact caret word. Provider fallbacks can propose a
+/// different spelling, but never select a different word in the buffer.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[allow(clippy::too_many_arguments)] // provider-routing context; see also capture.rs
 fn pick_word_fix(
@@ -1135,32 +1437,13 @@ fn pick_word_fix(
     spell: &hyprcorrect_core::OfflineProvider,
     lt_fallback: bool,
 ) -> Option<WordFixPlan> {
-    use std::sync::atomic::Ordering;
-
-    use crate::backend::capture;
     use hyprcorrect_core::ProviderId;
-
     let sentence = buffer
         .sentence_at_caret()
         .map(|s| s.sentence)
         .unwrap_or_else(|| at.word.clone());
-
     let use_llm = default == ProviderId::Llm && llm.is_some();
     let primary = primary_target(buffer, at);
-    // A recent mouse click leaves the buffer caret stale; scan
-    // every word in the buffer rather than just the ±30-char
-    // window around the (probably wrong) caret position.
-    let caret_suspect = capture::caret_suspect_flag().load(Ordering::Relaxed);
-    let max_chars = if caret_suspect {
-        i32::MAX
-    } else {
-        NEARBY_WORD_MAX_CHARS
-    };
-    if caret_suspect {
-        eprintln!(
-            "hyprcorrect: word-fix — caret suspect (recent click); scan widened to whole buffer"
-        );
-    }
 
     // Primary pass: the picked word at the caret. Each branch either
     // returns a finished plan / "nothing to do", or sets `run_lt` to
@@ -1180,17 +1463,9 @@ fn pick_word_fix(
                     );
                     return Some(plan_for(&primary, corrected, bracketed, ProviderId::Llm));
                 }
-                eprintln!(
-                    "hyprcorrect: word-fix — LLM left {:?} unchanged, scanning nearby",
-                    at.word
-                );
-                // Fall through to nearby scan via LLM.
-                if let Some(plan) = scan_nearby_llm(buffer, &sentence, &at.word, llm, max_chars) {
-                    return Some(plan);
-                }
                 notify_info(
                     "Nothing to correct",
-                    &format!("LLM thinks {bracketed} (and nearby) are fine in context."),
+                    &format!("LLM thinks {bracketed} is fine in context."),
                 );
                 return None;
             }
@@ -1241,12 +1516,12 @@ fn pick_word_fix(
     }
 
     if run_lt && let Some(lt) = languagetool {
-        match try_languagetool_word_fix(buffer, at, &sentence, &primary, bracketed, lt, max_chars) {
+        match try_languagetool_word_fix(buffer, at, &sentence, &primary, bracketed, lt) {
             LtWordOutcome::Fixed(plan) => return Some(plan),
             LtWordOutcome::NothingFound => {
                 notify_info(
                     "Nothing to correct",
-                    &format!("LanguageTool thinks {bracketed} (and nearby) are fine."),
+                    &format!("LanguageTool thinks {bracketed} is fine."),
                 );
                 return None;
             }
@@ -1263,16 +1538,9 @@ fn pick_word_fix(
     if let Some(fix) = spellbook_pick(spell, &at.word) {
         return Some(plan_for(&primary, fix, bracketed, ProviderId::Spellbook));
     }
-    eprintln!(
-        "hyprcorrect: word-fix — spellbook found no error in {:?}, scanning nearby",
-        at.word
-    );
-    if let Some(plan) = scan_nearby_spellbook(buffer, &at.word, spell, max_chars) {
-        return Some(plan);
-    }
     notify_warning(
         "Nothing to correct",
-        &format!("Spellbook didn't find an error in {bracketed} or nearby."),
+        &format!("Spellbook didn't find an error in {bracketed}."),
     );
     None
 }
@@ -1291,7 +1559,7 @@ enum LtWordOutcome {
     Failed,
 }
 
-/// Try to fix the caret word — and, failing that, a nearby word —
+/// Try to fix the exact caret word
 /// through LanguageTool, sending the whole `sentence` as context so
 /// confusable rules (their/there/they're, your/you're) can fire. Picks
 /// the first match whose span overlaps the target's position in the
@@ -1306,7 +1574,6 @@ fn try_languagetool_word_fix(
     primary: &PrimaryTarget,
     bracketed: &str,
     lt: &hyprcorrect_core::LanguageToolProvider,
-    max_chars: i32,
 ) -> LtWordOutcome {
     use hyprcorrect_core::ProviderId;
     // `primary_sentence` carries the buffer-byte range, so the target's
@@ -1316,15 +1583,8 @@ fn try_languagetool_word_fix(
     let target_in_sentence = primary_sentence
         .as_ref()
         .and_then(|s| word_in_sentence_bytes(s, primary.byte_start, primary.byte_end));
-    // Per-sentence corrections cache shared with the nearby scan: any
-    // nearby word whose containing sentence we've already checked reuses
-    // the result.
-    let mut sentence_cache = SentenceCache::new();
     match lt.check_text(sentence) {
         Ok(corrections) => {
-            if let Some(s) = primary_sentence.as_ref() {
-                sentence_cache.seed(s.buffer_byte_start, corrections.clone());
-            }
             let pick = match &target_in_sentence {
                 Some(range) => first_overlap_suggestion(&corrections, range),
                 // No sentence context (very short buffer, etc.): take
@@ -1347,14 +1607,7 @@ fn try_languagetool_word_fix(
                     ProviderId::LanguageTool,
                 ));
             }
-            eprintln!(
-                "hyprcorrect: word-fix — LT left {:?} unchanged, scanning nearby",
-                at.word
-            );
-            match scan_nearby_lt(buffer, &at.word, lt, max_chars, &mut sentence_cache) {
-                Some(plan) => LtWordOutcome::Fixed(plan),
-                None => LtWordOutcome::NothingFound,
-            }
+            LtWordOutcome::NothingFound
         }
         Err(e) => {
             eprintln!("hyprcorrect: word-fix LT failed ({e})");
@@ -1371,234 +1624,10 @@ fn spellbook_pick(spell: &hyprcorrect_core::OfflineProvider, word: &str) -> Opti
     correction.suggestions.into_iter().next()
 }
 
-/// Walk words near the buffer caret and return a plan for the
-/// first one Spellbook flags. Skips the primary word (already
-/// tried) and any word beyond `max_chars` from the caret.
-/// Caller passes `i32::MAX` to scan the entire buffer (used
-/// when a recent mouse click made the caret position unreliable).
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-fn scan_nearby_spellbook(
-    buffer: &hyprcorrect_core::Buffer,
-    primary_word: &str,
-    spell: &hyprcorrect_core::OfflineProvider,
-    max_chars: i32,
-) -> Option<WordFixPlan> {
-    for nw in buffer.words_near_caret() {
-        if nw.word == primary_word && nw.caret_offset_chars.abs() <= 1 {
-            // Skip the primary pick — `word_at_caret`'s entry is
-            // always at distance 0 or 1 (caret at end / inside).
-            continue;
-        }
-        if nw.caret_offset_chars.abs() > max_chars {
-            break; // sorted by distance, nothing closer follows
-        }
-        if let Some(fix) = spellbook_pick(spell, &nw.word) {
-            eprintln!(
-                "hyprcorrect: word-fix — nearby spellbook hit {:?} → {:?} (offset {})",
-                nw.word, fix, nw.caret_offset_chars
-            );
-            return Some(WordFixPlan {
-                original: nw.word.clone(),
-                fix,
-                byte_start: nw.byte_start,
-                byte_end: nw.byte_end,
-                label: nw.word,
-                provider: hyprcorrect_core::ProviderId::Spellbook,
-            });
-        }
-    }
-    None
-}
-
-/// Walk words near the buffer caret, ask the LLM once per word
-/// to fix-in-context, and return a plan for the first one the
-/// LLM rewrites. Caps the per-chord LLM cost at a few extra
-/// round-trips — same rate-limit / latency profile as a manual
-/// re-trigger by the user. `max_chars` is `i32::MAX` for the
-/// post-mouse-click "scan everything" mode, otherwise the normal
-/// ±30-char window around the caret.
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-fn scan_nearby_llm(
-    buffer: &hyprcorrect_core::Buffer,
-    sentence: &str,
-    primary_word: &str,
-    llm: &hyprcorrect_core::LlmProvider,
-    max_chars: i32,
-) -> Option<WordFixPlan> {
-    const MAX_NEARBY_LLM_CALLS: usize = 4;
-    let mut calls = 0;
-    for nw in buffer.words_near_caret() {
-        if nw.word == primary_word && nw.caret_offset_chars.abs() <= 1 {
-            continue;
-        }
-        if nw.caret_offset_chars.abs() > max_chars {
-            break;
-        }
-        if calls >= MAX_NEARBY_LLM_CALLS {
-            break;
-        }
-        calls += 1;
-        match llm.fix_word_in_context(sentence, &nw.word) {
-            Ok(corrected) => {
-                let corrected = corrected.trim().to_string();
-                if corrected.is_empty() || corrected == nw.word {
-                    continue;
-                }
-                eprintln!(
-                    "hyprcorrect: word-fix — nearby LLM hit {:?} → {:?} (offset {})",
-                    nw.word, corrected, nw.caret_offset_chars
-                );
-                return Some(WordFixPlan {
-                    original: nw.word.clone(),
-                    fix: corrected,
-                    byte_start: nw.byte_start,
-                    byte_end: nw.byte_end,
-                    label: nw.word,
-                    provider: hyprcorrect_core::ProviderId::Llm,
-                });
-            }
-            Err(e) => {
-                eprintln!("hyprcorrect: word-fix nearby LLM call failed ({e}) — stopping scan");
-                return None;
-            }
-        }
-    }
-    None
-}
-
-/// Walk words near the buffer caret and return a plan for the
-/// first one LanguageTool flags, with the *containing sentence* sent
-/// as context — same machinery as the primary path so homonym /
-/// confusable rules can fire for nearby words too.
-///
-/// `cache` is a per-sentence corrections cache seeded by the caller
-/// with the caret-sentence result. Multiple nearby words that share
-/// a sentence (the common case for ±30-char scans) reuse one LT
-/// round-trip. Capped by [`MAX_NEARBY_LT_SENTENCES`] *unique*
-/// sentences per chord — sentences are bigger payloads than single
-/// words, so the cap is lower than the old per-word one.
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-fn scan_nearby_lt(
-    buffer: &hyprcorrect_core::Buffer,
-    primary_word: &str,
-    lt: &hyprcorrect_core::LanguageToolProvider,
-    max_chars: i32,
-    cache: &mut SentenceCache,
-) -> Option<WordFixPlan> {
-    const MAX_NEARBY_LT_SENTENCES: usize = 2;
-    for nw in buffer.words_near_caret() {
-        if nw.word == primary_word && nw.caret_offset_chars.abs() <= 1 {
-            continue;
-        }
-        if nw.caret_offset_chars.abs() > max_chars {
-            break;
-        }
-        let Some(sentence) = buffer.sentence_containing(nw.byte_start) else {
-            continue;
-        };
-        // Bail out only when we'd need to call LT for a *new*
-        // sentence we haven't seen yet and we've already used our
-        // budget. Already-cached sentences are free to consult.
-        if !cache.has(sentence.buffer_byte_start)
-            && cache.sentences_fetched() >= MAX_NEARBY_LT_SENTENCES
-        {
-            break;
-        }
-        let corrections = match cache.get_or_fetch(&sentence, lt) {
-            Ok(cs) => cs,
-            Err(e) => {
-                eprintln!("hyprcorrect: word-fix nearby LT call failed ({e}) — stopping scan");
-                return None;
-            }
-        };
-        let Some(target) = word_in_sentence_bytes(&sentence, nw.byte_start, nw.byte_end) else {
-            continue;
-        };
-        if let Some(fix) = first_overlap_suggestion(corrections, &target)
-            && fix != nw.word
-        {
-            eprintln!(
-                "hyprcorrect: word-fix — nearby LT hit {:?} → {:?} (offset {}, with context)",
-                nw.word, fix, nw.caret_offset_chars
-            );
-            return Some(WordFixPlan {
-                original: nw.word.clone(),
-                fix,
-                byte_start: nw.byte_start,
-                byte_end: nw.byte_end,
-                label: nw.word,
-                provider: hyprcorrect_core::ProviderId::LanguageTool,
-            });
-        }
-    }
-    None
-}
-
-/// Per-sentence corrections cache shared between the primary LT
-/// pass and [`scan_nearby_lt`]. Keyed by the sentence's
-/// `buffer_byte_start` so the same buffer region never gets two
-/// LT round-trips per chord.
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-struct SentenceCache {
-    entries: std::collections::HashMap<usize, Vec<hyprcorrect_core::Correction>>,
-    fetched: usize,
-}
-
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-impl SentenceCache {
-    fn new() -> Self {
-        Self {
-            entries: std::collections::HashMap::new(),
-            fetched: 0,
-        }
-    }
-
-    /// Pre-populate with a sentence we've already checked (e.g. the
-    /// caret-sentence the primary path queried). Counts toward the
-    /// fetched total so the nearby-scan cap accounts for it.
-    fn seed(&mut self, buffer_byte_start: usize, corrections: Vec<hyprcorrect_core::Correction>) {
-        if self
-            .entries
-            .insert(buffer_byte_start, corrections)
-            .is_none()
-        {
-            self.fetched += 1;
-        }
-    }
-
-    fn has(&self, buffer_byte_start: usize) -> bool {
-        self.entries.contains_key(&buffer_byte_start)
-    }
-
-    fn sentences_fetched(&self) -> usize {
-        self.fetched
-    }
-
-    /// Returns a shared reference to the cached corrections for
-    /// `sentence`, fetching via `lt` (and caching the result) if
-    /// the sentence isn't already known.
-    fn get_or_fetch(
-        &mut self,
-        sentence: &hyprcorrect_core::Sentence,
-        lt: &hyprcorrect_core::LanguageToolProvider,
-    ) -> Result<&Vec<hyprcorrect_core::Correction>, hyprcorrect_core::LanguageToolError> {
-        use std::collections::hash_map::Entry;
-        let key = sentence.buffer_byte_start;
-        match self.entries.entry(key) {
-            Entry::Occupied(e) => Ok(e.into_mut()),
-            Entry::Vacant(e) => {
-                let cs = lt.check_text(&sentence.sentence)?;
-                self.fetched += 1;
-                Ok(e.insert(cs))
-            }
-        }
-    }
-}
-
 /// Byte range of `[buffer_start, buffer_end)` translated into
 /// `sentence`-relative bytes. Returns `None` when the buffer range
 /// doesn't lie entirely within the sentence — defensive, in practice
-/// nearby words always fall fully inside their containing sentence.
+/// the word should fall fully inside its containing sentence.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn word_in_sentence_bytes(
     sentence: &hyprcorrect_core::Sentence,
@@ -1670,16 +1699,18 @@ fn first_overlap_suggestion(
 fn plan_for(
     primary: &PrimaryTarget,
     fix: String,
-    bracketed: &str,
-    provider: hyprcorrect_core::ProviderId,
+    _bracketed: &str,
+    _provider: hyprcorrect_core::ProviderId,
 ) -> WordFixPlan {
     WordFixPlan {
         original: primary.original.clone(),
         fix,
         byte_start: primary.byte_start,
         byte_end: primary.byte_end,
-        label: bracketed.to_string(),
-        provider,
+        #[cfg(target_os = "macos")]
+        label: _bracketed.to_string(),
+        #[cfg(target_os = "macos")]
+        provider: _provider,
     }
 }
 
@@ -1702,7 +1733,7 @@ fn char_step_left(text: &str, from: usize, steps: usize) -> usize {
 /// user can confirm exactly which character the daemon thinks
 /// the caret is on, since the TUI's visible cursor block can sit
 /// a position over.
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(target_os = "macos")]
 fn format_word_with_caret(word: &str, chars_before: usize, chars_after: usize) -> String {
     let chars: Vec<char> = word.chars().collect();
     if chars_after == 0 {
@@ -1718,44 +1749,6 @@ fn format_word_with_caret(word: &str, chars_before: usize, chars_after: usize) -
         format!("|[{on}]{after}")
     } else {
         format!("{before}[{on}]{after}")
-    }
-}
-
-/// Clipboard fallback for the empty-buffer case. Best-effort —
-/// doesn't work in terminals, and only in apps where
-/// `Ctrl+Shift+Left` selects the previous word. Failures are
-/// logged but never fatal.
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-fn fix_via_clipboard(provider: &hyprcorrect_core::OfflineProvider) {
-    use crate::backend::clipboard;
-    let word = match clipboard::copy_previous_word() {
-        Ok(w) => w,
-        Err(e) => {
-            eprintln!("hyprcorrect: clipboard fallback skipped — {e}");
-            return;
-        }
-    };
-    let trimmed = word.trim();
-    if trimmed.is_empty() {
-        return;
-    }
-    let Some(correction) = provider.check_text(trimmed).into_iter().next() else {
-        return;
-    };
-    let Some(fix) = correction.suggestions.into_iter().next() else {
-        return;
-    };
-    // The selection is still live — typing replaces it in place.
-    // We restore any leading/trailing whitespace from the original
-    // wl-paste payload so we don't trim the user's spacing.
-    let leading_ws_len = word.len() - word.trim_start().len();
-    let trailing_ws_len = word.len() - word.trim_end().len();
-    let mut replacement = String::with_capacity(word.len());
-    replacement.push_str(&word[..leading_ws_len]);
-    replacement.push_str(&fix);
-    replacement.push_str(&word[word.len() - trailing_ws_len..]);
-    if let Err(e) = clipboard::type_replacement(&replacement) {
-        eprintln!("hyprcorrect: clipboard fallback type-back failed: {e}");
     }
 }
 
@@ -2042,34 +2035,6 @@ fn focused_monitor_size() -> (f32, f32) {
     (logical_width, usable_height)
 }
 
-/// Read the current `input:follow_mouse` value via hyprctl, as a string (e.g.
-/// `"1"`). `None` if hyprctl is unavailable or the value can't be parsed.
-#[cfg(target_os = "linux")]
-fn read_follow_mouse() -> Option<String> {
-    let out = bounded_hyprctl_output(&["getoption", "input:follow_mouse", "-j"], 64 * 1024).ok()?;
-    let json = serde_json::from_slice::<serde_json::Value>(&out.stdout).ok()?;
-    json["int"].as_i64().map(|n| n.to_string())
-}
-
-/// Set `input:follow_mouse` via hyprctl. Returns whether it succeeded.
-#[cfg(target_os = "linux")]
-fn set_follow_mouse(value: &str) -> bool {
-    bounded_hyprctl_output(&["keyword", "input:follow_mouse", value], 64 * 1024)
-        .map(|o| o.status.success())
-        .unwrap_or(false)
-}
-
-/// Give keyboard focus to the window with this Hyprland address. Addresses are
-/// stored normalized — lowercase hex without the `0x` prefix — and `focuswindow`
-/// wants it back. Best-effort; the natural post-popup refocus is the fallback.
-#[cfg(target_os = "linux")]
-fn focus_window_by_address(address: &str) {
-    let _ = bounded_hyprctl_output(
-        &["dispatch", "focuswindow", &format!("address:0x{address}")],
-        64 * 1024,
-    );
-}
-
 #[cfg(target_os = "linux")]
 fn bounded_hyprctl_output(
     args: &[&str],
@@ -2083,81 +2048,18 @@ fn bounded_hyprctl_output(
     )
 }
 
-/// Pins keyboard focus for the duration of a multi-keystroke emit so a stray
-/// mouse move can't hand half the retyped correction to another window.
-/// Disables focus-follows-mouse (`input:follow_mouse 0`) on creation and
-/// restores the user's previous value on drop — covering early returns and
-/// panics alike. A no-op when follow-mouse is already off (no race to guard) or
-/// hyprctl is unavailable, so it never changes behavior on non-Hyprland setups.
-///
-/// Note: a hard kill (SIGKILL) *during* an emit would leave follow_mouse at 0
-/// until the next Hyprland config reload; the RAII restore covers every normal
-/// exit path, and an emit is short, so this is a negligible edge.
-#[cfg(target_os = "linux")]
-struct FocusLock {
-    /// The value to restore on drop — `None` when we changed nothing.
-    restore: Option<String>,
-}
-
-#[cfg(target_os = "linux")]
-impl FocusLock {
-    fn engage() -> Self {
-        let restore = match read_follow_mouse() {
-            // Already off → no race to guard, and nothing to restore.
-            Some(v) if v == "0" => None,
-            Some(v) => set_follow_mouse("0").then_some(v),
-            None => None,
-        };
-        Self { restore }
-    }
-}
-
-#[cfg(target_os = "linux")]
-impl Drop for FocusLock {
-    fn drop(&mut self) {
-        if let Some(v) = self.restore.take() {
-            set_follow_mouse(&v);
-        }
-    }
-}
-
-/// Install per-class Hyprland windowrules so the review popup
-/// always opens floating (and centered). Uses `hyprctl keyword
-/// windowrule` — the rules persist for the running Hyprland
-/// session, just like our `hyprctl keyword bind`. Idempotent:
-/// re-registering the same rule on a daemon restart is a no-op.
+/// Install initial placement rules through the active Hyprland config
+/// provider. Review windows also restore their rule immediately before mapping.
 #[cfg(target_os = "linux")]
 fn install_window_rules() {
-    // Only the transient review popup is floated/centered by us. The prefs
-    // window opens *tiled* (no rule), obeying Hyprland's normal tiling; its
-    // floating width is capped from inside the app instead — a `maxsize`
-    // windowrule doesn't clamp a window's live floating resize, and a Wayland
-    // max-size hint would force-float it (see prefs.rs `update`).
-    const REVIEW_CLASS: &str = "hyprcorrect-review";
-    // The prefs "Browse…" file picker is a GTK portal dialog; without a
-    // rule Hyprland tiles it and it opens *behind* the prefs window. Float
-    // + center it so it pops over the top. (Generic portal class, but
-    // floating file-choosers is the conventional behavior anyway.)
-    const PORTAL_CLASS: &str = "xdg-desktop-portal-gtk";
-    // Hyprland's current syntax (post-deprecation of windowrulev2):
-    // `windowrule = <rule>, match:class <CLASS>`. State-bearing rules
-    // require the `on` suffix (`float on`, not bare `float`).
-    for rule in [
-        format!("float on, match:class {REVIEW_CLASS}"),
-        format!("center on, match:class {REVIEW_CLASS}"),
-        format!("float on, match:class {PORTAL_CLASS}"),
-        format!("center on, match:class {PORTAL_CLASS}"),
+    use hyprcorrect_platform::linux::window_rules;
+
+    for result in [
+        window_rules::install_review(),
+        window_rules::install_file_picker(),
     ] {
-        let result = bounded_hyprctl_output(&["keyword", "windowrule", &rule], 64 * 1024);
-        match result {
-            Ok(output) if !output.status.success() => {
-                eprintln!(
-                    "hyprcorrect: windowrule install failed for {rule:?}: {}",
-                    String::from_utf8_lossy(&output.stderr).trim(),
-                );
-            }
-            Err(e) => eprintln!("hyprcorrect: hyprctl not available for windowrules: {e}"),
-            _ => {}
+        if let Err(error) = result {
+            eprintln!("hyprcorrect: windowrule install failed: {error}");
         }
     }
 }
@@ -2196,9 +2098,11 @@ fn spawn_review_window() {
 /// Honor a `review-apply` signal: emit the proposed correction to the
 /// originating window (the popup already slept ~150 ms after closing
 /// itself, so Hyprland has had a chance to refocus the source).
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(target_os = "macos")]
 fn apply_review(
     buffers: &mut std::collections::HashMap<String, hyprcorrect_core::Buffer>,
+    origin: Option<ReviewSource>,
+    sequence: u64,
     pause_per_backspace_ms: u32,
     pause_per_char_ms: u32,
 ) {
@@ -2208,21 +2112,49 @@ fn apply_review(
     let Ok(Some(req)) = read_review_request() else {
         return;
     };
-    // Pin keyboard focus to the originating window for the whole emit: disable
-    // focus-follows-mouse first (so a mouse move mid-retype can't split the
-    // correction across windows), then refocus the source window by address —
-    // the popup just closed and Hyprland normally refocuses it, but make it
-    // explicit and deterministic. `_lock` restores follow_mouse when this
-    // function returns.
+    let Some(ReviewSource::Tracked { address, revision }) = origin else {
+        clear_review();
+        return;
+    };
+    let guard = InputGuard {
+        address: address.clone(),
+        sequence,
+    };
+    let unchanged = !req.pending
+        && address == req.window_address
+        && buffers.get(&address).is_some_and(|buffer| {
+            buffer.revision() == revision
+                && buffer.sentence_at_caret().is_some_and(|at| {
+                    at.sentence == req.original
+                        && at.trailing == req.trailing
+                        && at.chars_before_caret == req.chars_before_caret
+                        && at.chars_after_caret == req.chars_after_caret
+                })
+        });
+    if !unchanged
+        || req.corrected.len() > hyprcorrect_core::input::MAX_TARGET_BYTES
+        || req.corrected.chars().any(char::is_control)
+        || req.original.matches(hyprcorrect_core::EMOJI_MARKER).count()
+            != req
+                .corrected
+                .matches(hyprcorrect_core::EMOJI_MARKER)
+                .count()
+        || !req
+            .original
+            .chars()
+            .all(|c| c.is_ascii() || c == hyprcorrect_core::EMOJI_MARKER)
+        || !guard.ready()
+    {
+        notify_stale_input();
+        clear_review();
+        return;
+    }
     let _lock = FocusLock::engage();
-    focus_window_by_address(&req.window_address);
-    // Extra settle pause before the emit. The popup just closed and
-    // Hyprland is delivering the focus event to the source window;
-    // the receiving app (terminal TUIs especially) needs a beat to
-    // drain its first input batch before the backspace burst lands.
-    // The popup-side `REFOCUS_DELAY_MS` covers the focus-handoff
-    // proper; this covers the app's post-focus settling.
-    std::thread::sleep(std::time::Duration::from_millis(100));
+    if !guard.ready() {
+        notify_stale_input();
+        clear_review();
+        return;
+    }
     // Backspaces (left of caret) = original's left half + trailing
     //   whitespace that sits between sentence and caret.
     // Deletes (right of caret) = original's right half.
@@ -2262,7 +2194,12 @@ fn apply_review(
                 buf.apply_around_caret(backspaces, deletes, &insert);
             }
         }
-        Err(e) => eprintln!("hyprcorrect: review emit failed: {e}"),
+        Err(e) => {
+            if let Some(buffer) = buffers.get_mut(&req.window_address) {
+                buffer.clear();
+            }
+            eprintln!("hyprcorrect: review emit failed: {e}");
+        }
     }
     clear_review();
 }
@@ -2355,10 +2292,11 @@ fn build_tray_pixmaps(paused: bool) -> Vec<crate::backend::tray::IconPixmap> {
 /// the sentence goes through the LLM; otherwise (or on LLM failure)
 /// we fall back to the offline spellbook provider so the trigger
 /// never silently no-ops.
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(target_os = "macos")]
 #[allow(clippy::too_many_arguments)] // provider-routing + emit-timing context
 fn fix_last_sentence(
     buffer: &mut hyprcorrect_core::Buffer,
+    guard: &InputGuard,
     provider: &hyprcorrect_core::OfflineProvider,
     smart: hyprcorrect_core::ProviderId,
     llm: Option<&hyprcorrect_core::LlmProvider>,
@@ -2422,7 +2360,15 @@ fn fix_last_sentence(
     let insert = format!("{corrected}{}", at.trailing);
     // Lock focus to the (already-focused) target window for the emit so a mouse
     // move can't divert the retype mid-stream. Restored when `_lock` drops.
+    if !at.sentence.is_ascii() || !guard.ready() {
+        notify_stale_input();
+        return;
+    }
     let _lock = FocusLock::engage();
+    if !guard.ready() {
+        notify_stale_input();
+        return;
+    }
     match emit::replace_around_caret_with_delay(
         backspaces,
         deletes,
@@ -2441,11 +2387,14 @@ fn fix_last_sentence(
                 ),
             );
         }
-        Err(e) => eprintln!("hyprcorrect: {e}"),
+        Err(e) => {
+            buffer.clear();
+            eprintln!("hyprcorrect: {e}");
+        }
     }
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(target_os = "macos")]
 fn truncate(s: &str, n: usize) -> String {
     if s.chars().count() <= n {
         s.to_string()
@@ -2496,7 +2445,10 @@ fn is_plausible_correction(original: &str, candidate: &str) -> bool {
     let c = candidate.trim().chars().count();
     // Generous on real growth (added words / punctuation), but a chat
     // reply balloons well past this.
-    c <= o.max(8) * 3 + 60 && !looks_conversational(candidate)
+    (o == 0 || c > 0)
+        && c <= o.max(8) * 3 + 60
+        && !candidate.chars().any(char::is_control)
+        && !looks_conversational(candidate)
 }
 
 /// Whether `candidate` is a plausible *single-word* fix of `original` —
@@ -2506,6 +2458,7 @@ fn is_plausible_word_fix(original: &str, candidate: &str) -> bool {
     let c = candidate.trim();
     !c.is_empty()
         && !c.chars().any(char::is_whitespace)
+        && !candidate.chars().any(char::is_control)
         && c.chars().count() <= original.chars().count().max(4) * 3 + 12
         && !looks_conversational(c)
 }
@@ -2815,12 +2768,6 @@ impl FocusLock {
     }
 }
 
-/// No-op on macOS: when the review popup closes, the OS refocuses the
-/// prior app on its own. An explicit activate would need Apple Events
-/// (Automation) permission, deferred to the post-M2 NSPanel review popup.
-#[cfg(target_os = "macos")]
-fn focus_window_by_address(_address: &str) {}
-
 /// No compositor window rules on macOS. The review popup is an ordinary
 /// window for M2; a borderless `NSPanel` is a later refinement.
 #[cfg(target_os = "macos")]
@@ -3059,6 +3006,54 @@ mod tests {
     use hyprcorrect_core::{Correction, Sentence};
 
     use super::{apply_with_suggestions, first_overlap_suggestion, word_in_sentence_bytes};
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn navigation_and_mouse_clicks_discard_the_tracked_context() {
+        use hyprcorrect_core::{Buffer, Key, ResetKind};
+        for key in [
+            Key::MoveLeft,
+            Key::MoveRight,
+            Key::WordLeft,
+            Key::WordRight,
+            Key::LineStart,
+            Key::LineEnd,
+            Key::Reset(ResetKind::Other),
+            Key::Reset(ResetKind::Tab),
+            Key::Reset(ResetKind::Up),
+        ] {
+            let mut buffer = Buffer::from_text("old teh text".into(), 12).unwrap();
+            super::feed_key(&mut buffer, key, false);
+            assert!(buffer.word_at_caret().is_none(), "{key:?}");
+            for c in "fresh".chars() {
+                super::feed_key(&mut buffer, Key::Char(c), false);
+            }
+            assert_eq!(buffer.sentence_at_caret().unwrap().sentence, "fresh");
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn retyping_the_same_text_cannot_revalidate_an_old_review() {
+        use hyprcorrect_core::{Buffer, Key, ResetKind};
+        let mut buffer = Buffer::from_text("teh".into(), 3).unwrap();
+        let revision = buffer.revision();
+        super::feed_key(&mut buffer, Key::Reset(ResetKind::Other), false);
+        for c in "teh".chars() {
+            super::feed_key(&mut buffer, Key::Char(c), false);
+        }
+        assert_eq!(buffer.word_at_caret().unwrap().word, "teh");
+        assert_ne!(buffer.revision(), revision);
+    }
+
+    #[test]
+    fn provider_control_characters_never_become_synthetic_input() {
+        for candidate in ["the\u{1b}", "the\n", "the\u{7}"] {
+            assert!(!super::is_plausible_word_fix("teh", candidate));
+            assert!(!super::is_plausible_correction("teh", candidate));
+        }
+        assert!(!super::is_plausible_correction("teh", ""));
+    }
 
     #[test]
     fn apply_with_suggestions_orders_left_to_right_and_keeps_backups() {

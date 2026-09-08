@@ -36,5 +36,6 @@ import sys
 ast.parse(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"))
 PY
 PYTHONDONTWRITEBYTECODE=1 python3 "$plugin_dir/packaging/omarchy/tests/companion_security.py"
+PYTHONDONTWRITEBYTECODE=1 python3 "$plugin_dir/packaging/omarchy/tests/setup_security.py"
 "$qmltestrunner" -input "$plugin_dir/packaging/omarchy/tests/tst_companion_sanitizer.qml"
 "$qmllint" -I /usr/share/omarchy/shell "$widget" "$service"

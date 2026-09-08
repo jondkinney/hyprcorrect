@@ -22,6 +22,12 @@ clap.workspace = true
 env_logger.workspace = true
 serde_json.workspace = true
 
+[target.'cfg(target_os = "linux")'.dependencies]
+libloading.workspace = true
+libc.workspace = true
+zbus = "5.13"
+wl-clipboard-rs = "0.9.3"
+
 [features]
 # Forwarded to hyprcorrect-ui: the notarized macOS prebuild enables this
 # (alongside the [patch.crates-io] cohort fork pins) so the prefs window gets

@@ -34,3 +34,14 @@ pub fn run_preferences() {
 pub fn run_review() {
     review::run();
 }
+
+pub use review::INPUT_REVIEW_TIMEOUT;
+
+/// Review text for an editor-owned transaction. The result returns directly to
+/// that editor; cancellation never asks the daemon to type or delete anything.
+pub fn run_input_review(
+    request: hyprcorrect_core::runtime::ReviewRequest,
+    compute: impl Fn(bool) -> hyprcorrect_core::runtime::ReviewRequest + Send + 'static,
+) -> Result<Option<String>, String> {
+    review::run_input(request, compute)
+}

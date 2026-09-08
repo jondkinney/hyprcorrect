@@ -38,6 +38,9 @@ pub enum FocusEvent {
 pub struct InitialFocus {
     pub address: String,
     pub class: String,
+    pub pid: u32,
+    /// Omarchy also tags terminals with custom TUI app IDs.
+    pub is_terminal: bool,
 }
 
 /// An error subscribing to Hyprland's IPC event stream.
@@ -91,7 +94,7 @@ fn socket2_path() -> Result<PathBuf, FocusError> {
 
 /// Query `hyprctl activewindow -j` for the currently focused window.
 /// Returns `None` if the call fails or no window is focused.
-fn query_active_window() -> Option<InitialFocus> {
+pub fn query_active_window() -> Option<InitialFocus> {
     let output = hyprcorrect_core::bounded_process::output(
         Command::new("hyprctl").args(["activewindow", "-j"]),
         Duration::from_secs(3),
@@ -109,7 +112,22 @@ fn query_active_window() -> Option<InitialFocus> {
     if address.is_empty() {
         None
     } else {
-        Some(InitialFocus { address, class })
+        let value = serde_json::from_str::<serde_json::Value>(text).ok()?;
+        let pid = value.get("pid")?.as_u64()?.try_into().ok()?;
+        let is_terminal = value
+            .get("tags")
+            .and_then(serde_json::Value::as_array)
+            .is_some_and(|tags| {
+                tags.iter()
+                    .take(64)
+                    .any(|tag| matches!(tag.as_str(), Some("terminal" | "terminal*")))
+            });
+        Some(InitialFocus {
+            address,
+            class,
+            pid,
+            is_terminal,
+        })
     }
 }
 

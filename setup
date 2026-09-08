@@ -1,0 +1,61 @@
+#!/usr/bin/python3
+"""Finish Omarchy plugin setup by enabling Bash integration explicitly."""
+
+import argparse
+import os
+from pathlib import Path
+import stat
+
+
+def candidates(home):
+    # Fixed install locations; do not select executable code from PATH.
+    return [home / ".local/bin/hyprcorrect", home / ".cargo/bin/hyprcorrect",
+            Path("/usr/bin/hyprcorrect")]
+
+
+def open_binary(path):
+    value = os.fspath(path)
+    if not path.is_absolute() or len(os.fsencode(value)) > 4096:
+        raise ValueError("--binary must name an absolute path of at most 4096 bytes")
+    # Executable aliases may be symlinks. Pin their resolved inode and validate
+    # that descriptor before exec; no pathname is reopened after validation.
+    fd = os.open(value, os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC)
+    try:
+        info = os.fstat(fd)
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid not in (0, os.geteuid())
+                or stat.S_IMODE(info.st_mode) & 0o022
+                or not stat.S_IMODE(info.st_mode) & 0o111):
+            raise ValueError("Hyprcorrect must be an executable regular file owned by you or root, without group/world write access")
+        return fd
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description="Enable Hyprcorrect Bash shortcuts and configured TUI command launchers (backs up ~/.bashrc changes).")
+    parser.add_argument("--binary", type=Path, help="absolute path to the installed Hyprcorrect binary")
+    args = parser.parse_args(argv)
+    paths = [args.binary] if args.binary else candidates(Path.home())
+    for path in paths:
+        try:
+            fd = open_binary(path)
+        except FileNotFoundError:
+            continue
+        except (OSError, ValueError) as error:
+            parser.exit(1, f"hyprcorrect setup: {error}\n")
+        print("Enabling Bash integration and configured TUI command launchers. Existing shell settings are preserved.", flush=True)
+        # This descriptor remains open through exec. The native CLI resolves
+        # its durable executable path and performs the bounded profile update.
+        os.set_inheritable(fd, True)
+        try:
+            os.execv(f"/proc/self/fd/{fd}", [str(path), "input", "install", "bash"])
+        except OSError as error:
+            parser.exit(1, f"hyprcorrect setup: could not start Hyprcorrect: {error.strerror}\n")
+        finally:
+            os.close(fd)
+    parser.exit(1, "hyprcorrect setup: install a Hyprcorrect build with shell integration first, or pass --binary /absolute/path/to/hyprcorrect\n")
+
+
+if __name__ == "__main__":
+    main()

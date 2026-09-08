@@ -1,0 +1,44 @@
+# External-editor contracts. See docs/tui-bridge.md before adding a profile.
+version = 1
+
+[[profiles]]
+name = "codex"
+commands = ["codex"]
+editor_keys = ["ctrl+g"]
+
+[[profiles]]
+name = "claude"
+commands = ["claude"]
+editor_keys = ["ctrl+g"]
+
+[[profiles]]
+name = "kimi"
+commands = ["kimi"]
+editor_keys = ["ctrl+g"]
+
+# The older Python CLI shares its executable name with the newer Kimi TUI.
+[[profiles]]
+name = "kimi-cli"
+commands = ["kimi"]
+editor_keys = ["ctrl+o"]
+automatic = false
+
+# https://opencode.ai/docs/keybinds/ — default leader, then editor_open.
+[[profiles]]
+name = "opencode"
+commands = ["opencode"]
+editor_keys = ["ctrl+x", "e"]
+
+# https://github.com/badlogic/pi-mono/tree/main/packages/coding-agent
+# Uses VISUAL/EDITOR when the externalEditor setting is unset.
+[[profiles]]
+name = "pi"
+commands = ["pi"]
+editor_keys = ["ctrl+g"]
+
+# https://github.com/charmbracelet/crush/blob/main/internal/ui/model/keys.go
+[[profiles]]
+name = "crush"
+commands = ["crush"]
+editor_keys = ["ctrl+o"]
+editor_env = ["EDITOR"]

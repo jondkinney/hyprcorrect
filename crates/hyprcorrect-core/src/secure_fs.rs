@@ -20,6 +20,14 @@ pub struct FileIdentity {
     modified_nanoseconds: i64,
     changed_seconds: i64,
     changed_nanoseconds: i64,
+    permissions: u32,
+}
+
+impl FileIdentity {
+    /// Permission bits read from the same descriptor as the file snapshot.
+    pub fn permissions(self) -> u32 {
+        self.permissions
+    }
 }
 
 /// One bounded file snapshot and the identity it was read from.
@@ -731,6 +739,7 @@ mod imp {
             modified_nanoseconds: metadata.mtime_nsec(),
             changed_seconds: metadata.ctime(),
             changed_nanoseconds: metadata.ctime_nsec(),
+            permissions: metadata.mode() & 0o777,
         }
     }
 
@@ -744,6 +753,7 @@ mod imp {
             modified_nanoseconds: stat.st_mtime_nsec as i64,
             changed_seconds: stat.st_ctime as i64,
             changed_nanoseconds: stat.st_ctime_nsec as i64,
+            permissions: stat.st_mode as u32 & 0o777,
         }
     }
 
@@ -792,6 +802,7 @@ mod imp {
             modified_nanoseconds: 0,
             changed_seconds: 0,
             changed_nanoseconds: 0,
+            permissions: 0o600,
         };
         Ok(Some(Snapshot { bytes, identity }))
     }

@@ -25,6 +25,7 @@ use hyprcorrect_core::{Chord, Key, ResetKind};
 use super::chord_capture::ChordCaptureSlot;
 use super::ffi::*;
 use super::keymap;
+use crate::activity::{self, CapturedKey};
 
 /// Which control keys clear the per-window typing buffer. Runtime view
 /// the classifier reads on every keystroke; rebuilt from config on load
@@ -82,7 +83,6 @@ pub enum CaptureError {
 // --- Daemon-wide shared state -----------------------------------------------
 
 static RESET_KEY_CONFIG: OnceLock<RwLock<ResetKeyConfig>> = OnceLock::new();
-static CARET_SUSPECT: OnceLock<Arc<AtomicBool>> = OnceLock::new();
 /// Latest device-independent modifier flags seen by the tap. Read by
 /// [`wait_mods_clear`] so emit can hold off until the trigger chord is
 /// released.
@@ -99,15 +99,6 @@ fn reset_key_config() -> &'static RwLock<ResetKeyConfig> {
 /// every config reload.
 pub fn set_reset_keys(cfg: ResetKeyConfig) {
     *reset_key_config().write().expect("reset-key lock") = cfg;
-}
-
-/// Shared "a recent mouse click may have moved the caret" flag. The
-/// word-fix path widens its scan to the whole buffer while it's set; the
-/// daemon clears it after a fix or a reset key.
-pub fn caret_suspect_flag() -> Arc<AtomicBool> {
-    CARET_SUSPECT
-        .get_or_init(|| Arc::new(AtomicBool::new(false)))
-        .clone()
 }
 
 /// Block up to `timeout` for the chord modifiers (⌘/⌃/⌥/⇧) to clear, so
@@ -148,13 +139,12 @@ struct ChordKey {
 }
 
 struct TapContext {
-    tx: Sender<Key>,
+    tx: Sender<CapturedKey>,
     /// Trigger / action chords whose key-press the tap must NOT buffer
     /// (Carbon already intercepts them, but this is the belt-and-braces
     /// the Linux backend also keeps).
     suppression: Vec<ChordKey>,
     chord_capture: Arc<ChordCaptureSlot>,
-    caret_suspect: Arc<AtomicBool>,
     /// The tap's mach port, stored as `usize` so it can be read back in
     /// the callback to re-enable after a timeout disable.
     port: AtomicUsize,
@@ -212,7 +202,7 @@ pub fn fire_accessibility_prompt() {
 pub fn start(
     chords: &[Chord],
     chord_capture: Arc<ChordCaptureSlot>,
-) -> Result<Receiver<Key>, CaptureError> {
+) -> Result<Receiver<CapturedKey>, CaptureError> {
     // Capture pre-flight. Bail with Permission only if the process has
     // NEITHER the listen-event grant NOR Accessibility trust — because on
     // macOS 13+ the ListenOnly session tap is created and delivers events
@@ -242,8 +232,7 @@ pub fn start(
         })
         .collect();
 
-    let (tx, rx) = mpsc::channel::<Key>();
-    let caret_suspect = caret_suspect_flag();
+    let (tx, rx) = mpsc::channel::<CapturedKey>();
     let (ready_tx, ready_rx) = mpsc::channel::<Result<(), CaptureError>>();
 
     let spawn = thread::Builder::new()
@@ -255,7 +244,6 @@ pub fn start(
                 tx,
                 suppression,
                 chord_capture,
-                caret_suspect,
                 port: AtomicUsize::new(0),
             });
             let ctx_ptr = Box::into_raw(ctx);
@@ -343,7 +331,7 @@ unsafe extern "C" fn tap_callback(
         }
         kCGEventLeftMouseDown => {
             // A click may have moved the caret away from the buffer end.
-            ctx.caret_suspect.store(true, Ordering::Relaxed);
+            let _ = activity::send(&ctx.tx, Key::Reset(ResetKind::Other));
             return event;
         }
         kCGEventFlagsChanged => {
@@ -393,7 +381,7 @@ unsafe extern "C" fn tap_callback(
 
     // 3) Classify into a buffer key.
     if let Some(key) = classify(keycode, &m) {
-        let _ = ctx.tx.send(key);
+        let _ = activity::send(&ctx.tx, key);
         return event;
     }
 
@@ -401,11 +389,11 @@ unsafe extern "C" fn tap_callback(
     //    shortcut, which we treat as a reset since it may edit text).
     if m.command || m.ctrl {
         // ⌘V paste, ⌘Z undo, ⌘A select-all… caret/text may have moved.
-        let _ = ctx.tx.send(Key::Reset(ResetKind::Other));
+        let _ = activity::send(&ctx.tx, Key::Reset(ResetKind::Other));
         return event;
     }
     if let Some(c) = typed_char(event) {
-        let _ = ctx.tx.send(Key::Char(c));
+        let _ = activity::send(&ctx.tx, Key::Char(c));
     }
     event
 }

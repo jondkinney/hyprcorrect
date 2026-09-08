@@ -22,11 +22,10 @@ updated automatically by the GitHub release workflow when
 
 ## Hard vs optional deps
 
-- **Hard**: `wtype` (the only emit path), `hyprland` (the daemon
-  registers its chord via `hyprctl bind`), `libxkbcommon` (capture
-  keysym translation), `libsecret` (LLM API key storage), plus the
+- **Hard**: `hyprland` (the daemon
+  registers its chord via `hyprctl bind`), `libxkbcommon` (shortcut
+  recording), `libsecret` (LLM API key storage), plus the
   graphics stack (`wayland`, `libglvnd`, `fontconfig`, `freetype2`)
   the egui prefs window needs.
-- **Optional**: `wl-clipboard` — only the clipboard / selection
-  fallback path uses it, and the daemon degrades gracefully when
-  it's missing.
+- **Optional**: `at-spi2-core` enables direct editing of supported desktop text
+  fields. Shell and agent input adapters work independently of AT-SPI.

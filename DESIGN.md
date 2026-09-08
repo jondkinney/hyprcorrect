@@ -1,6 +1,6 @@
 # hyprcorrect — Design
 
-**Status:** design / pre-implementation.
+**Status:** implemented; platform coverage and limits are described below.
 
 ## What it is
 
@@ -33,45 +33,245 @@ together from day one; Windows scaffolded as a stub.
 
 - Live as-you-type checking or squiggly underlines. hyprcorrect acts
   only on the hotkey.
-- Fixing arbitrary, older text far from the caret in terminals — not
-  reliably possible (see *Terminals*).
+- Editing terminal output/scrollback or arbitrary unsupported TUI input.
 - Grammar rewriting / style. Spelling and typos are the scope; grammar
   is whatever the chosen provider happens to offer.
 - Windows as a shipping target initially.
 
-## The core decision: a keystroke buffer
+## Acquiring text and replacing a verified range
 
-There are three ways to "grab" the word to correct:
+The Linux input layer requires an editor-owned snapshot: text,
+cursor offset and the identity of the input being edited. The selected word
+or sentence ends at or before the cursor. Trailing whitespace and all text to
+the right remain intact; word corrections also preserve trailing punctuation.
+Newlines are hard boundaries. The existing
+spelling providers and review UI consume that range.
 
-| Approach | How | Verdict |
-|---|---|---|
-| Clipboard + simulated selection | Select-word, copy, read clipboard, paste correction | Universal-ish, but clipboard races, per-app keybindings, and **fails in terminals** |
-| Accessibility APIs | Read the focused element's text/selection | Clean where supported; patchy coverage, no working cross-app story on Wayland |
-| **Keystroke buffer** | A global listener buffers what was typed; replace via backspace + retype | **Works everywhere, terminals included** |
+- Bash uses `READLINE_LINE` / `READLINE_POINT`; Zsh uses `BUFFER` / `CURSOR`.
+  `hyprcorrect input init bash|zsh` prints widgets bound to Ctrl-Alt-F/G, also
+  forwarded by the daemon. The synchronous widget retains ownership
+  of the input until it applies the bounded response.
+- Linux agent wrappers use each agent's external-editor handoff. An on-demand
+  random, zero-width cursor marker identifies the original caret in the full
+  draft. No ordinary input history is recorded. The native helper removes the
+  marker before provider work and atomically checks the file revision before
+  replacing it. The application's own editor reload places the caret at the end.
+- On Linux the global chords probe AT-SPI in a short-lived native child, scoped
+  to the active window's process. The child retains the same accessible object
+  across a provider call or review and rereads its state before applying. It
+  supports editable Text interfaces, including multiline fields and those
+  without EditableText. Password fields, selections and terminal screen buffers
+  are refused. No AT-SPI library is required to load the main daemon.
+- The writer tries Fcitx5 only when its surrounding text exactly matches the
+  fresh accessible field at the same caret (allowing truncated IM context).
+  A separate child talks to the optional C++ addon, which deletes/commits in
+  one input-method transaction and waits for a real frontend acknowledgement.
+  **Fcitx is not a standalone desktop reader**: a real GTK fixture demonstrates
+  stale cached text/carets after navigation. AT-SPI supplies live field identity.
+- Without a matching IM context, EditableText deletes/inserts only the range
+  before the caret. A Text-only field uses AT-SPI selection of that exact range
+  and a directed Ctrl+V after field, selection and clipboard revalidation.
+  If reported selection offsets are inconsistent, the helper pins those offsets
+  as opaque selection identity and uses a directed Ctrl+C to verify the actual
+  selected bytes before publishing the replacement again. This handles the
+  Chromium fixture's shifted selection offsets around emoji without guessing.
+  All writers verify the resulting complete text/caret. No writer is retried
+  after dispatching an edit. A failed post-edit check tells the user to inspect
+  the field; these application APIs do not offer atomic compare-and-swap.
+- Unsupported Linux fields are left untouched and report that editable text is
+  unavailable. There is no keystroke reconstruction or blind keyboard selection.
 
-hyprcorrect keeps its own rolling buffer of recently typed text via a
-global key listener. When a hotkey fires it already knows the last word
-or sentence — nothing is read back from the focused app. Replacement is
-"emit N backspaces, type the correction," which works everywhere.
-(This is the same approach Espanso uses.)
+Linux queries current focus when each action arrives, independently of queued
+window events. It waits for physical modifier release before forwarding a
+shortcut and verifies the source is still focused. The shell/agent obtains its
+actual draft when the request reaches the focused pane; AT-SPI retains and
+revalidates the same input object. No typed-history sequence gates these routes.
+Keyboard monitoring retains modifier state and resolves key names only for
+explicit shortcut recording in Preferences. Mouse tracking and synthetic
+backspace replacement have been removed from the Linux backend.
 
-This makes the manual two-word-highlight step from the macOS prototype
-unnecessary: "fix last 2 words" / "fix last sentence" are just buffer
-queries.
+### Native input boundaries
 
-**Secondary mode:** when the buffer is empty or untrusted (see *Reset
-triggers*), hyprcorrect falls back to selection + clipboard — simulate
-word-select, copy, correct, paste, restore — the prototype's method.
-Best-effort; does not work in terminals.
+Shell and AT-SPI frames are `decimal-cursor NUL UTF-8-text NUL`, capped at
+32 KiB of text plus 32 framing bytes; correction targets/replacements are capped
+at 8 KiB. UTF-8 boundaries are validated. Bash uses byte cursor positions and
+Zsh/AT-SPI use character positions, converted by the native adapter. Text is
+never interpolated into shell syntax or passed to the helper in arguments/environment.
+The generated shell integration pins the executable's absolute path.
+
+Shell stdin has a two-second total deadline, and an oversized streaming request
+fails at the sentinel byte. AT-SPI probes have two-second deadlines; applying
+has a six-second deadline to include the nested writer helper and confirmation,
+with a two-minute maximum wait for review. The helper has a 512 MiB address-space
+limit for third-party D-Bus allocations, limits traversal to 4096 retained nodes,
+2048 children per node and 32 levels (also a 1.2-second traversal deadline),
+and limits text reads to 8192 characters.
+The daemon kills/reaps abandoned helpers. Pipe output is explicitly flushed;
+stdout contains only bounded frames and stderr is discarded by the daemon.
+
+The Fcitx addon exposes one 120-second transaction bound to its originating
+D-Bus connection. The Rust client authenticates the service's UID and pins its
+unique bus owner. Replacements arrive as sealed memory descriptors, at most
+4000 bytes, never unbounded strings or readable pipes in the input server.
+Focus, capability, text, geometry and reset changes invalidate pending edits.
+No key-event watcher or provider runs in the addon.
+
+Clipboard paste uses a separate bounded helper, preserving at most 32 MIME
+formats / 8 MiB in memory with a 1.2-second content-read deadline. A unique MIME
+marker identifies its temporary offer. It restores only while that marker is
+still present; a newer copy is retained. Parent EOF/timeout also attempts a
+restore. Like wl-copy, a successful restore keeps an owner process until another
+copy replaces it. Clipboard snapshots across different MIME offers cannot be
+atomic; a format-set change cancels preparation. Selected-text readback is used
+only to verify a range already determined from the live accessible field; it
+never operates on terminal grids.
 
 ### Terminals
 
-Replacement works in terminals: backspace deletes from the shell line
-editor, typed characters insert. *Reading* does not — the
-selection/clipboard fallback cannot select a shell command line. So in a
-terminal only the buffer path is available, which is exactly the "fix
-what I just typed" case. Fixing older text already on a terminal line is
-out of scope.
+Shell integration and the shared TUI bridge correct old, pasted or
+recalled input after navigation. Applications do not inherit Readline/ZLE
+widgets; the agent launcher inserts a transparent PTY with a private editor
+handoff. The daemon sends only Ctrl-Alt-F/G to supported terminal classes. The
+currently focused pane routes that request, including when Herdr's persistent
+server owns the actual child process. Word/sentence actions in terminals do not
+fall back to keystroke reconstruction.
+
+Explicit setup installs executable shims for the automatic TUI profiles in the
+user data directory's `hyprcorrect/bin`. Bash/Zsh initialization prepends this
+directory to PATH without duplicating entries and defines forwarding functions
+only where no user alias or function already exists. Completion registrations
+are preserved. Child processes, `env`, `command`, and multiplexer panes inherit
+the executable shims; the functions also handle later PATH reordering by version
+managers. Original binaries are not modified.
+
+The CLI, installer and shell functions consume one versioned TOML catalog,
+`crates/hyprcorrect-core/tui-profiles.toml`. Bounded user overrides/additions live
+beside `config.toml` in `tui-profiles.toml`. Profiles describe command aliases,
+sequential editor keys, editor environment variables and bounded handoff timing.
+The PTY has no app-name branches. `input run --profile` accepts explicit binary
+paths; one-off `--editor-key` options cover compatible unregistered TUIs.
+Disabled or removed profiles make existing automatic shims pass through.
+See [the TUI bridge contract](docs/tui-bridge.md) for schema and extension tests.
+
+Automatic launch attaches whenever stdin/stdout are terminals, without parsing
+agent arguments. Noninteractive descriptors or `HYPRCORRECT_DISABLE=1` execute
+the checked original with unchanged arguments and descriptors, no socket and no
+editor override. Executable resolution skips candidates whose canonical parent
+is the shim directory, including symlinks back to those shims. A bounded header
+read also skips generated shims inherited from other data directories, avoiding
+recursive launch. PATH is bounded
+to 32 Ki characters and 256 entries; the shim-directory path is bounded to 4096
+characters. An original binary launched by absolute path, a separate PATH or
+an agent already running cannot acquire the PTY retrospectively.
+
+The PTY forwards bytes in 16 KiB output / 4 KiB input chunks, retaining only a
+partial shortcut sequence. Shortcuts inside bracketed paste remain literal.
+While correction is active, input stays in the terminal's bounded input queue.
+The external editor uses an owner-only socket in a descriptor-pinned runtime
+directory, authenticates same-UID peers and a random 128-bit session capability,
+and exchanges metadata only (2 KiB/message, 0.5–2 second I/O deadlines).
+Normal editor invocations pass through to the user's original editor while
+disabling correction interception. Nested agent launches retain the original
+editor rather than recursively invoking the parent bridge. Executables selected from PATH are opened,
+validated and descriptor-pinned before launch; the helper uses the absolute
+native executable and system Python with isolated imports. Each session exposes
+its descriptor-pinned editor script as a single `/proc/.../editor` pathname,
+avoiding app differences in parsing `$EDITOR` arguments and spaces. The native
+binary remains descriptor-pinned until the session exits.
+The compositor handoff targets a validated window address using separate
+key down/up operations (`hl.dsp.send_key_state` on Lua configurations, the
+legacy dispatcher on hyprlang). The Lua release is scheduled in the compositor
+so it still runs if the daemon exits. This bypasses compositor shortcut matching
+and avoids recursive triggers if Ctrl+Alt+F/G are bound globally. Terminal tags
+also cover Omarchy's custom terminal/TUI app IDs. Herdr's Kitty keyboard press,
+repeat and release encodings are handled explicitly; repeats/releases do not
+request a second correction.
+Multiplexers route these terminal bytes to the focused pane; no multiplexer
+control API is used in production. The adapter's editor shortcut is injected
+directly into its child PTY, past bindings such as Zellij's Ctrl+G lock mode.
+The daemon publishes its PID only after installing its signal handlers and
+finishing startup, so persistent compositor bindings cannot kill it with an
+early SIGUSR1.
+
+The native draft helper accepts a 40-byte ASCII marker seed with a two-second
+stdin deadline. It opens a user-owned regular draft through secure_fs under a
+512 KiB hard cap. Marker cleanup is committed and acknowledged before any
+provider work (32 KiB text / 8 KiB correction bounds). Provider failure or a
+45-second deadline therefore reloads the original clean draft. Missing or
+duplicate markers and unsafe files fail without editing. An unacknowledged
+handoff blocks submission until explicit editor recovery; request startup has
+a configurable deadline (three seconds by default). Recovery recognizes the
+complete editor-key sequence or a repeated correction shortcut, including
+fragmented Kitty press/release events, and drops ordinary input/Enter. Recovery
+removes a leftover marker without correction.
+No draft copies or correction text are stored in the session directory; its
+socket is removed on exit. SIGKILL can leave an inert directory until runtime
+cleanup at logout/reboot.
+
+Agent limitations are explicit: insert-mode text prompts only, the native app
+places the caret at the end, and Codex trims trailing whitespace when reloading.
+Kimi's and Pi's configured editors must allow per-launch environment overrides.
+Other TUIs with the editor contract need only a profile; those without a draft
+handoff need another explicit editing capability. Reading a terminal grid does not identify a
+writable input range.
+
+Review and LLM review use the same acquisition path as immediate correction.
+The daemon forwards Ctrl+Alt+R/L to the focused terminal; Bash/Zsh widgets and
+the agent PTY recognize both commands. `input correct --action` accepts word,
+sentence, review and review-llm; the former `--boundary` spelling remains an
+alias. Both review actions select the actual sentence range before the cursor.
+
+The native input helper owns an in-memory review transaction and runs the
+existing popup directly. Provider work and escalation exchange one bounded
+request/result through capacity-one channels. The popup returns only an
+explicitly accepted replacement to its owner. It never reads or writes the
+daemon's global review file, sends a review-apply signal, or types into a
+window. The shell validates its retained snapshot; the agent helper checks its
+cleaned draft file identity before publishing. Cancel/close leaves the original
+draft intact, including when a provider is still running. Other open reviews
+cannot replace this transaction's state.
+
+Each direct review has a 300-second UI deadline; the editor helper has 315
+seconds and its PTY has 318 seconds after the editor connects. The marker is
+still cleaned and acknowledged before opening the popup. Proposed text remains
+within the 8 KiB target cap. The UI retains at most 256 suggestion sets, 16
+alternatives per set and 256 bytes per suggestion string. Apply revalidates
+the final edited replacement through `Target::replace`.
+
+The desktop Escalate chord forwards Ctrl+Alt+L when a review popup is focused.
+The popup chooses its owning transport: a direct transaction's worker channel,
+or the legacy daemon review's separate `review-escalate` action. This avoids
+routing the shortcut through an unrelated global review or feeding it back
+into itself. At a terminal prompt the same chord starts an LLM review.
+
+### Explicit shell setup
+
+The repository's executable `setup` finishes Omarchy installation by invoking
+`input install bash` on the installed native binary. It checks fixed install
+locations, validates owner/type/mode on an open executable descriptor, and execs
+that descriptor. Executable aliases can be symlinks; profile files cannot.
+There is no setup side effect during QML loading or plugin enabling.
+
+Linux agent shims are installed explicitly before the profile block. Their
+directory and files are owner-only (0700); reads and generated scripts are capped
+at 32 KiB. Existing files must have the generated header, safe ownership, modes
+and type. Writes use `secure_fs` with checked file identity; unmanaged files and
+symlinks are refused. Executable and directory paths are quoted using the same
+bounded, control-character-rejecting routine as profile setup, and a PATH
+separator in the directory is refused. Removing one shell's profile block leaves
+the shared launchers available to other configured shells.
+
+Profile setup reads at most 256 KiB through `secure_fs`, retains that limit after
+adding its block, backs up the original under a unique sibling name with mode
+0600, and publishes against the observed file identity. It preserves the
+profile's original permissions and all bytes outside its marked block, including
+a missing final newline or non-UTF8 comments. Duplicate or incomplete markers
+are refused. Repeated installation is a no-op; moving the native binary updates
+the same block. Removal affects only the managed block. The source command quotes
+an absolute executable path, rejects control/bidi characters and skips loading
+when the executable is absent. A failed publication leaves the original backup
+available. Existing terminals pick up the change only after starting a new shell
+or explicitly sourcing their profile.
 
 ## Architecture
 
@@ -113,24 +313,20 @@ with a per-OS backend:
 
 | Capability | Linux / Wayland | macOS | Windows (stub) |
 |---|---|---|---|
-| Key capture (observe-only) | `evdev` `/dev/input` + `xkbcommon` for keycode→char | `CGEventTap` (listen) | `WH_KEYBOARD_LL` |
-| Synthetic input | `virtual-keyboard-v1` protocol (wtype-style) | `CGEvent` + unicode string | `SendInput` |
+| Keyboard monitoring | `evdev` modifiers + `xkbcommon` for explicit shortcut recording | `CGEventTap` (listen) | `WH_KEYBOARD_LL` |
+| Text replacement | Shell/agent drafts; AT-SPI-verified Fcitx, range edits or selection/paste | `CGEvent` + unicode string | `SendInput` |
 | Global hotkey | Hyprland `hyprctl eval` + `hl.bind` for Lua configs, `hyprctl keyword bind` for legacy configs, then `SIGUSR1`; `ashpd` GlobalShortcuts portal once compositor auto-bind matures | `RegisterEventHotKey` (Carbon) | `RegisterHotKey` |
 | Focused app | Hyprland IPC (`activewindow`) | `NSWorkspace.frontmostApplication` | `GetForegroundWindow` |
 | Tray / menu bar | `ksni` | `NSStatusItem` | — |
 
 Notes:
 
-- **Linux capture** is `evdev`, observe-only — read events, never grab.
-  Needs read access to `/dev/input` (the `input` group); setup detects
-  and guides this. Keycodes are mapped to characters through
-  `xkbcommon` so the user's layout and dead keys are honored.
-- **Linux emulation** uses the `virtual-keyboard-unstable-v1` Wayland
-  protocol — the technique `wtype` uses (upload a transient keymap, send
-  keysyms) — so it needs no extra daemon or permissions on wlroots
-  compositors. `ydotool`/uinput is a documented fallback for non-wlroots.
-  `enigo` is evaluated as a single cross-platform emulation crate; if its
-  Wayland path is insufficient we keep the direct protocol impl.
+- **Linux keyboard monitoring** reads evdev without grabbing devices. It needs
+  read access to `/dev/input` to wait for modifier release and record shortcuts.
+  It does not translate ordinary key presses into text or retain typing history.
+- **Linux replacement** uses editor-owned drafts or an accessible input object.
+  The compositor forwards a fixed Ctrl+Alt action chord to the focused terminal
+  pane. No text is typed or deleted through `wtype`.
 - **Hotkeys:** on Hyprland today the daemon adds an inline `hl.bind`
   through `hyprctl eval` (or `hyprctl keyword bind` on legacy configs)
   whose `exec` raises `SIGUSR1` on itself —
@@ -153,11 +349,10 @@ Notes:
 
 ### Platform interface — M2 macOS surface
 
-M3 froze the module-level API the daemon and prefs subprocess expect.
-The Linux backend already satisfies it; macOS M2 fills the same shape
-under `crates/hyprcorrect-platform/src/macos/`, after which `main.rs`
-only needs an `#[cfg(target_os = "macos")]` clone of `run_daemon`
-calling `platform::macos::*` instead of `platform::linux::*`.
+The original M2 interface below describes the legacy macOS capture/emit path.
+Linux now uses `capture::start(chord_capture)` for modifier state and recording,
+and `emit::request_input_action(action, address)` for directed editor requests.
+Shared provider and configuration code remains in the daemon.
 
 ```rust
 // capture
@@ -251,67 +446,26 @@ macOS-specific extras M2 will need on top of the shared interface:
   buffers degrade to per-app buffers, which is still a strict
   improvement over the M1 "single global buffer" the Linux side had.
 
-## The keystroke buffer
+## Legacy macOS text tracking
 
-A bounded, in-memory rolling buffer of characters typed in each focused
-element. The daemon keeps **one buffer per window**, keyed by the
-compositor's window address; the active buffer is whichever window
-currently has focus.
+The Linux daemon has no typing-history fallback. The separate macOS backend
+still uses a bounded rolling buffer for its synthetic-input implementation. Navigation is not modeled
+as an exact cursor position: arrows, Home/End and word jumps invalidate it.
+Clicks travel through the same sequenced channel as keys, so further typing
+starts a fresh suffix. Held repeats invalidate instead of estimating how many
+characters the compositor delivered. Enter, Tab, Escape, vertical navigation,
+Delete and Insert reset regardless of legacy reset-key settings.
 
-- Printable keys append to the active window's buffer; Backspace pops.
-- Queries: last word, last N words, last sentence (sentence = split on
-  `.!?` with simple boundary rules — trivial since we hold the literal
-  text).
-- **Reset triggers** — anything within the focused window that means
-  the caret may no longer sit at the buffer's end:
-  arrow/Home/End/PageUp-Down, Ctrl+arrows, Enter, Tab, Esc, undo/redo.
-  Only the active window's buffer is cleared; other windows' buffers
-  are untouched. After a reset "fix last word" does nothing until
-  typing resumes — correct and safe (better than corrupting text). The
-  selection fallback covers "fix something I didn't just type."
-- **Per-window storage:** switching focus does *not* clear buffers, so
-  returning to a window and triggering can still fix the last word you
-  typed there. Buffers are dropped when their window closes.
-- **Inherent limit of the keystroke model:** events the daemon cannot
-  observe — mouse clicks inside the window, app-driven edits
-  (autocomplete, autocorrect, paste), undo/redo done with a mouse — can
-  leave a window's buffer out of sync with what is actually on screen.
-  In that state the chord will garble text. The review popup (M4) is
-  the safety net: it shows the planned edit before it lands.
-- After applying a correction the buffer is rewritten to the corrected
-  text so fixes can chain; if anything is uncertain it resets instead.
+Changing focus clears the destination buffer, except the return from a closing
+review that requested apply; its source revision is checked before emission. Pause/resume clears
+all remembered text. A correction never searches another word and never sends
+End to establish a guessed line boundary. Counted deletion is restricted to
+ASCII input, with existing emoji-marker preservation retained for review.
 
-**Known limitations:**
-
-- **IME composition.** The Linux capture path reads raw keys via
-  `evdev` and translates them through `xkbcommon`. For IME-composed
-  input (CJK preedit, dead-key sequences for Latin scripts) the buffer
-  records the *physical* keys, not the *composed* glyph the user
-  actually committed. Until M5+ wires a per-platform composition
-  observer (`text-input-v3` on Wayland, `NSTextInputClient` on macOS),
-  the buffer state for IME input is unreliable and `fix-last-word` /
-  `fix-last-sentence` can over-backspace or replace the wrong text.
-  The blocklist is the practical escape hatch: add your IME-using
-  apps to it so the daemon doesn't try.
-- **Synthetic-typing drops.** Very fast `wtype` runs occasionally lose
-  characters in some apps. `config.behavior.inter_key_delay_ms`
-  (Preferences → Behavior) sets a per-key delay applied to every
-  wtype call — 2 ms is the safe default; raise it for any app that
-  drops characters.
-
-## Replacement mechanics
-
-Given the buffer ends with `<word><trailing-whitespace>` and the caret
-is after the whitespace:
-
-1. Let `tail` = the trailing whitespace run, `word` = the word before it.
-2. Emit `len(tail) + len(word)` backspaces.
-3. Type `correction + tail`.
-
-The caret ends where it started and surrounding spacing is preserved.
-This is the clean form of the prototype's "select word+space, strip the
-space" trick. "Fix last sentence" is the same over a larger span; the
-span never crosses a newline because Enter is a reset trigger.
+Synthetic input remains a best-effort fallback: it cannot make an arbitrary
+application's editing operations atomic, and application changes not represented
+by captured keys may be unknowable. Direct adapters are the route to correcting
+existing text after navigation.
 
 ## Correction providers
 
@@ -366,7 +520,13 @@ hotkey:
 - `review` — open the popup for the last word / N words / sentence.
 
 The **review popup** (egui) opens with the proposed correction shown as
-editable text and has two modes that `Ctrl+E` toggles between. The popup
+editable text. Before mapping on Hyprland, it registers its floating/centered
+placement through the active Lua or legacy config interface. A stable named
+Lua rule prevents duplicates; registration on every launch also covers direct
+shell reviews and compositor config reloads without a daemon restart. The
+fixed compositor calls each have a three-second deadline and 64 KiB bounds
+on stdout/stderr, and validate the response text as well as the exit status.
+The popup has two modes that `Ctrl+E` toggles between. It
 opens in word-edit by default, or straight into vim when
 `behavior.review_starts_in_vim` is set (in which case `Ctrl+E` flips to
 word-edit); switching from vim re-diffs the edited sentence so vim edits
@@ -531,7 +691,7 @@ defensively:
   reliably exposed, suppression leans on an app blocklist and a manual
   pause.
 - A visible **pause control** (tray menu + a hotkey) and a tray
-  indicator showing capture state.
+  indicator showing whether desktop correction shortcuts are paused.
 - Typed text leaves the machine only when a network provider (LLM,
   remote LanguageTool) is the active backend, and only the snippet being
   corrected. The spellbook default keeps everything local. The GUI states

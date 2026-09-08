@@ -154,6 +154,10 @@ fn config_provider() -> Result<ConfigProvider, String> {
     parse_config_provider(&output.stdout)
 }
 
+pub(super) fn uses_lua_config() -> Result<bool, String> {
+    Ok(config_provider()? == ConfigProvider::Lua)
+}
+
 fn parse_config_provider(stdout: &[u8]) -> Result<ConfigProvider, String> {
     let status: serde_json::Value =
         serde_json::from_slice(stdout).map_err(|e| format!("parse `hyprctl status -j`: {e}"))?;

@@ -7,14 +7,64 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- General external-editor TUI bridge with shared built-in profiles for Codex,
+  Claude Code, both Kimi handoffs, OpenCode, Pi and Crush. User TOML profiles,
+  `input run`, `input profiles` and `htui` allow extension without rebuilding.
+- Profile-derived automatic launchers, multi-key editor handoffs and recovery,
+  a single executable editor path, and contract tests for every built-in profile.
+- Optional Fcitx5 native addon for on-demand surrounding-text replacement,
+  with live AT-SPI field/caret validation, sealed replacement descriptors and
+  frontend acknowledgement. No typing history or key-event hook is used.
+- Multiline AT-SPI range edits and verified selection/paste for Text-only
+  fields, including Chromium. Preserve text after the caret, formatting outside
+  the edited range and the regular clipboard's bounded MIME formats.
+- Automated Fcitx protocol tests in Linux CI, real GTK/Qt input-module fixtures,
+  and Chromium word/sentence/rich-text tests covering input events and undo.
+- Shell setup installs automatic Codex/Claude/Kimi launchers for terminal
+  invocations, including scripts and multiplexer children using the configured
+  PATH. All arguments pass through; pipes and `HYPRCORRECT_DISABLE=1` bypass the
+  bridge. Original binaries and custom shell commands are preserved.
+- On-demand Linux draft correction for Codex, Claude Code and Kimi via private
+  external-editor handoffs, with explicit agent launchers and failure recovery.
+- Single-chord Ctrl+Alt+F/G terminal widgets and forwarding of the desktop
+  correction chords into the focused terminal/Herdr pane.
+- Omarchy `setup` entry point and `input install/uninstall bash|zsh` for backed-up,
+  repeatable shell configuration with managed source blocks.
+- Direct Bash/Zsh input correction using the shell's actual text and cursor.
+- Optional Linux AT-SPI correction and review for focused editable fields.
+
 ### Fixed
 
-- Recognize restricted local Docker sockets and authenticate explicit
-  LanguageTool actions through polkit. Passive status checks never prompt;
-  Install / Start reuses an existing managed container.
 - Persist Linux LLM credentials through Secret Service instead of the volatile
   kernel keyring. Migrate still-live keys, verify writes, and show read failures
   with a Retry control. Test persistence across a private keyring daemon restart.
+- Recognize restricted local Docker sockets and authenticate explicit
+  LanguageTool actions through polkit. Passive status checks never prompt;
+  Install / Start reuses an existing managed container.
+- Avoid rendering a stale review layout while closing after an edit removes
+  a word; cover the closing frames with headless and desktop regression tests.
+- Remove Linux typed-history correction and counted backspace replacement.
+  Route directly to the focused shell/agent or AT-SPI input, without the old
+  history-sequence guard; unsupported fields are left untouched.
+- Retain only modifier state and explicit shortcut recording on Linux, remove
+  obsolete typing-delay controls, and rename the bar pause control accordingly.
+- Float and center Review/Escalate windows on Lua-configured Hyprland, restoring
+  their placement rule before each popup opens, including after config reloads.
+- Route terminal Review and Escalate through the actual shell/agent draft,
+  preserving Apply, Cancel, edited suggestions and LLM escalation in the popup.
+- Allow Escalate to start a review from the prompt and isolate terminal reviews
+  from the daemon's shared review state.
+- Remove launch argument filtering so `codex --yolo`, resumed sessions and
+  future CLI flags cannot silently bypass the correction bridge.
+- Publish daemon controls only after signal handlers are ready, preventing an
+  early correction request from terminating a restarting daemon.
+- Cancel stale replacements after cursor movement, clicks, queued input or edits
+  made while a correction/review is pending.
+- Replace only the requested word; remove nearby-word guesses, End-based
+  navigation and the implicit select/copy fallback.
+- Refuse synthetic deletion while trigger modifiers remain held.
 
 ## [0.6.0](https://github.com/jondkinney/hyprcorrect/compare/v0.5.0...v0.6.0) - 2026-08-29
 

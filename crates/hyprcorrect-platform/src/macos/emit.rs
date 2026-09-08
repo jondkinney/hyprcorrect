@@ -26,6 +26,8 @@ const MODS_CLEAR_TIMEOUT_MS: u64 = 250;
 
 #[derive(Debug, thiserror::Error)]
 pub enum EmitError {
+    #[error("trigger modifiers are still held; correction cancelled")]
+    ModifiersHeld,
     #[error(
         "Accessibility permission is not granted — open System Settings → \
          Privacy & Security → Accessibility, enable hyprcorrect, then restart it"
@@ -68,7 +70,9 @@ pub fn replace_around_caret_with_delay(
     pause_per_backspace_ms: u32,
     pause_per_char_ms: u32,
 ) -> Result<(), EmitError> {
-    capture::wait_mods_clear(Duration::from_millis(MODS_CLEAR_TIMEOUT_MS));
+    if !capture::wait_mods_clear(Duration::from_millis(MODS_CLEAR_TIMEOUT_MS)) {
+        return Err(EmitError::ModifiersHeld);
+    }
     let src = EventSource::new()?;
     for _ in 0..deletes {
         src.tap_key(VK_RIGHT, 0);
@@ -90,7 +94,9 @@ pub fn emit_ops(
     pause_per_backspace_ms: u32,
     pause_per_char_ms: u32,
 ) -> Result<(), EmitError> {
-    capture::wait_mods_clear(Duration::from_millis(MODS_CLEAR_TIMEOUT_MS));
+    if !capture::wait_mods_clear(Duration::from_millis(MODS_CLEAR_TIMEOUT_MS)) {
+        return Err(EmitError::ModifiersHeld);
+    }
     let src = EventSource::new()?;
     for op in ops {
         match op {
@@ -126,7 +132,9 @@ pub fn anchored_replace_with_delay(
     pause_per_backspace_ms: u32,
     pause_per_char_ms: u32,
 ) -> Result<(), EmitError> {
-    capture::wait_mods_clear(Duration::from_millis(MODS_CLEAR_TIMEOUT_MS));
+    if !capture::wait_mods_clear(Duration::from_millis(MODS_CLEAR_TIMEOUT_MS)) {
+        return Err(EmitError::ModifiersHeld);
+    }
     let src = EventSource::new()?;
     // ⌃E → move caret to end of line (see VK_E doc), then walk Left.
     src.tap_key(VK_E, kCGEventFlagMaskControl);

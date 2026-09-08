@@ -48,6 +48,7 @@ getrandom = "0.3"
 libc = "0.2"
 sha2 = "0.10"
 url = "2"
+libloading = "0.8"
 
 # Decompressing the bundled WordNet definitions (gzip) at first lookup.
 flate2 = "1"

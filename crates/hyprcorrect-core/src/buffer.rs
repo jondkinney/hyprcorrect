@@ -158,13 +158,14 @@ pub struct NearbyWord {
 /// the text. `last_word` / `last_sentence` extract from the text
 /// *behind* the caret, so navigating left into already-typed text and
 /// hitting the correction chord still operates on the right region.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Buffer {
     text: String,
     /// Byte offset into `text`. Invariant: always at a UTF-8 char
     /// boundary, `0 <= caret <= text.len()`.
     caret: usize,
     capacity: usize,
+    revision: u64,
 }
 
 impl Default for Buffer {
@@ -174,17 +175,34 @@ impl Default for Buffer {
 }
 
 impl Buffer {
+    /// Seed a buffer from an authoritative, already bounded editor snapshot.
+    /// Unlike replaying characters this is linear in the snapshot size.
+    pub fn from_text(text: String, caret: usize) -> Option<Self> {
+        if !text.is_char_boundary(caret) {
+            return None;
+        }
+        let capacity = text.chars().count().max(DEFAULT_CAPACITY);
+        Some(Self {
+            text,
+            caret,
+            capacity,
+            revision: 0,
+        })
+    }
+
     /// Create a buffer holding at most `capacity` characters (at least 1).
     pub fn with_capacity(capacity: usize) -> Self {
         Self {
             text: String::new(),
             caret: 0,
             capacity: capacity.max(1),
+            revision: 0,
         }
     }
 
     /// Feed one unit of input to the buffer.
     pub fn push(&mut self, key: Key) {
+        self.revision = self.revision.wrapping_add(1);
         match key {
             Key::Char(c) => {
                 self.text.insert(self.caret, c);
@@ -249,6 +267,7 @@ impl Buffer {
         let Some(start) = self.shortcode_tail_start() else {
             return false;
         };
+        self.revision = self.revision.wrapping_add(1);
         let mut marker = [0u8; 4];
         self.text
             .replace_range(start..self.caret, EMOJI_MARKER.encode_utf8(&mut marker));
@@ -280,6 +299,7 @@ impl Buffer {
 
     /// Clear the buffer.
     pub fn clear(&mut self) {
+        self.revision = self.revision.wrapping_add(1);
         self.text.clear();
         self.caret = 0;
     }
@@ -465,6 +485,7 @@ impl Buffer {
     /// emulation layer fires `BackSpace × N` + `Delete × M` + the
     /// replacement text.
     pub fn apply_around_caret(&mut self, backspaces: usize, deletes: usize, insert: &str) {
+        self.revision = self.revision.wrapping_add(1);
         for _ in 0..backspaces {
             if self.caret == 0 {
                 break;
@@ -499,13 +520,16 @@ impl Buffer {
         self.caret
     }
 
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+
     /// Mirror an edit that happens at an arbitrary byte range —
     /// `byte_start..byte_end` is replaced with `insert`, and the
-    /// caret lands at `byte_start + insert.len()`. Used by the
-    /// nearby-word fallback when the picked word_at_caret turns
-    /// out to be fine but a typo a few words away is what the
-    /// user actually wanted to fix.
+    /// caret lands at `byte_start + insert.len()`. Callers must acquire
+    /// and verify this range from the editor before using it to emit.
     pub fn apply_at_word(&mut self, byte_start: usize, byte_end: usize, insert: &str) {
+        self.revision = self.revision.wrapping_add(1);
         debug_assert!(byte_start <= byte_end && byte_end <= self.text.len());
         self.text.replace_range(byte_start..byte_end, insert);
         self.caret = byte_start + insert.len();
