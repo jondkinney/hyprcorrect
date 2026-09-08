@@ -112,6 +112,8 @@ struct PrefsApp {
     /// Snapshot of `llm_keys` as it sits in the keychain — gates Save and
     /// drives which entries get written on Save.
     saved_llm_keys: BTreeMap<String, String>,
+    /// Failed reads stay visible until retried or replaced by a successful save.
+    key_load_errors: BTreeMap<String, String>,
     /// Which provider tab is selected in the Providers panel.
     llm_tab: LlmTab,
     /// Draft provider being filled in on the "+ Add Provider" tab.
@@ -232,7 +234,7 @@ enum KeyStatus {
 impl PrefsApp {
     fn new(
         saved: Config,
-        saved_llm_keys: BTreeMap<String, String>,
+        loaded_keys: LoadedKeys,
         shutdown_tx: Sender<()>,
         section: Section,
         raise: std::sync::Arc<std::sync::atomic::AtomicBool>,
@@ -251,8 +253,9 @@ impl PrefsApp {
         Self {
             config: saved.clone(),
             saved,
-            llm_keys: saved_llm_keys.clone(),
-            saved_llm_keys,
+            llm_keys: loaded_keys.keys.clone(),
+            saved_llm_keys: loaded_keys.keys,
+            key_load_errors: loaded_keys.errors,
             llm_tab,
             llm_draft: LlmConfig {
                 backend: String::new(),
@@ -701,10 +704,6 @@ impl PrefsApp {
             self.err(msg);
             return;
         }
-        if let Err(e) = self.config.save() {
-            self.err(format!("save failed: {e}"));
-            return;
-        }
         // Write any per-backend keys that changed. Collect first so the
         // error path can borrow `self` mutably without aliasing the maps.
         let key_writes: Vec<(String, String)> = self
@@ -730,6 +729,12 @@ impl PrefsApp {
                 self.err(format!("keychain write failed: {e}"));
                 return;
             }
+            self.saved_llm_keys.insert(backend.clone(), key);
+            self.key_load_errors.remove(&backend);
+        }
+        if let Err(e) = self.config.save() {
+            self.err(format!("save failed: {e}"));
+            return;
         }
         self.saved_llm_keys = self.llm_keys.clone();
         #[cfg(target_os = "linux")]
@@ -2710,6 +2715,33 @@ impl PrefsApp {
         touched |= padded_password_edit(ui, key).changed();
         ui.add_space(4.0);
         caption(ui, api_key_caption(backend));
+        if let Some(error) = self.key_load_errors.get(backend) {
+            ui.colored_label(
+                kanso::palette::WARN,
+                format!("Could not read the saved API key: {error}"),
+            );
+            let unedited = self.llm_keys.get(backend) == self.saved_llm_keys.get(backend);
+            if ui
+                .add_enabled(unedited, egui::Button::new("Retry keychain"))
+                .on_disabled_hover_text(
+                    "Save or cancel your edited key before reading the saved value.",
+                )
+                .clicked()
+            {
+                match secrets::get(&hyprcorrect_core::llm::key_name(backend)) {
+                    Ok(key) => {
+                        let key = key.unwrap_or_default();
+                        self.llm_keys.insert(backend.into(), key.clone());
+                        self.saved_llm_keys.insert(backend.into(), key);
+                        self.key_load_errors.remove(backend);
+                    }
+                    Err(error) => {
+                        self.key_load_errors
+                            .insert(backend.into(), error.to_string());
+                    }
+                }
+            }
+        }
 
         if !hyprcorrect_core::llm::is_backend_wired(backend) {
             ui.add_space(6.0);
@@ -3424,14 +3456,7 @@ pub(crate) fn run() {
     });
     // Load each configured provider's API key from the keychain
     // (`llm.<backend>`) so the per-tab key fields start populated.
-    let mut saved_llm_keys: BTreeMap<String, String> = BTreeMap::new();
-    for llm in &saved.providers.llms {
-        let key = secrets::get(&hyprcorrect_core::llm::key_name(&llm.backend))
-            .ok()
-            .flatten()
-            .unwrap_or_default();
-        saved_llm_keys.insert(llm.backend.clone(), key);
-    }
+    let loaded_keys = load_llm_keys(&saved, secrets::get);
     // The daemon can open us straight to a section (e.g. Providers when
     // the user tries to escalate to the LLM without a key configured).
     let initial_section = std::env::var("HYPRCORRECT_PREFS_SECTION")
@@ -3483,7 +3508,7 @@ pub(crate) fn run() {
             }
             Ok(Box::new(PrefsApp::new(
                 saved,
-                saved_llm_keys,
+                loaded_keys,
                 shutdown_tx,
                 initial_section,
                 raise.clone(),
@@ -3499,9 +3524,55 @@ pub(crate) fn run() {
     }
 }
 
+#[derive(Default)]
+struct LoadedKeys {
+    keys: BTreeMap<String, String>,
+    errors: BTreeMap<String, String>,
+}
+
+fn load_llm_keys(
+    config: &Config,
+    mut get: impl FnMut(&str) -> Result<Option<String>, secrets::SecretError>,
+) -> LoadedKeys {
+    let mut loaded = LoadedKeys::default();
+    for llm in &config.providers.llms {
+        let key = match get(&hyprcorrect_core::llm::key_name(&llm.backend)) {
+            Ok(key) => key.unwrap_or_default(),
+            Err(error) => {
+                loaded.errors.insert(llm.backend.clone(), error.to_string());
+                String::new()
+            }
+        };
+        loaded.keys.insert(llm.backend.clone(), key);
+    }
+    loaded
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn keychain_read_failures_remain_visible_without_erasing_other_loaded_keys() {
+        let mut config = Config::default();
+        config.providers.llms = ["anthropic", "openai", "gemini"]
+            .map(|backend| LlmConfig {
+                backend: backend.into(),
+                model: "test".into(),
+                base_url: None,
+            })
+            .to_vec();
+        let loaded = load_llm_keys(&config, |name| match name {
+            "llm.anthropic" => Ok(Some("test-only-credential".into())),
+            "llm.openai" => Err(secrets::SecretError::Keychain("locked".into())),
+            _ => Ok(None),
+        });
+        assert_eq!(loaded.keys["anthropic"], "test-only-credential");
+        assert_eq!(loaded.keys["openai"], "");
+        assert_eq!(loaded.keys["gemini"], "");
+        assert_eq!(loaded.errors.len(), 1);
+        assert!(loaded.errors["openai"].contains("locked"));
+    }
 
     #[test]
     fn validate_accepts_well_formed_chords() {

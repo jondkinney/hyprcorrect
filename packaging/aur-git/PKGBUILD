@@ -9,6 +9,7 @@ url="https://github.com/jondkinney/hyprcorrect"
 license=('MIT' 'Apache-2.0')
 options=(!debug)
 depends=(
+    'dbus'
     'fontconfig'
     'freetype2'
     'hyprland'
@@ -24,6 +25,7 @@ makedepends=(
     'pkgconf'
 )
 optdepends=(
+    'gnome-keyring: persistent LLM credential storage (or another Secret Service provider)'
     'wl-clipboard: enables the clipboard / selection fallback when the keystroke buffer is empty'
 )
 provides=("$_pkgname=$pkgver")

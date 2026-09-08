@@ -444,8 +444,10 @@ upgrade. On macOS it is a borderless `NSPanel`.
 - `config.toml` under the platform config directory, resolved by the
   `directories` crate (`~/.config/hyprcorrect/` on Linux); `toml` + `serde`.
 - Secrets (LLM API keys) go in the OS keychain via the `keyring` crate
-  (macOS Keychain, libsecret/kwallet, Windows Credential Manager) —
-  never in `config.toml`.
+  (persistent Secret Service on Linux, macOS Keychain, Windows Credential
+  Manager), never in `config.toml`. Linux explicitly selects Secret Service;
+  the kernel backend is retained only to migrate still-available older keys.
+  Saves verify readback, and Preferences keeps read errors visible.
 - egui preferences window (`hyprcorrect-ui`, pattern from
   `vernier-ui/prefs.rs`), panels: Hotkeys, Providers, Behavior
   (inter-key delay, reset sensitivity), Privacy (app blocklist, password

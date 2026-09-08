@@ -105,6 +105,24 @@ pub fn key_name(backend: &str) -> String {
     format!("llm.{backend}")
 }
 
+/// Custom endpoints explicitly allow an absent key (e.g. local Ollama). Keep
+/// those usable in a headless shell with no Secret Service. Named cloud
+/// providers always surface keychain failures and never try unauthenticated.
+fn provider_key(
+    required: bool,
+    stored: Result<Option<String>, secrets::SecretError>,
+) -> Result<String, LlmError> {
+    let key = match stored {
+        Ok(key) => key.unwrap_or_default(),
+        Err(_) if !required => String::new(),
+        Err(error) => return Err(LlmError::Keychain(error.to_string())),
+    };
+    if required && key.is_empty() {
+        return Err(LlmError::NoApiKey);
+    }
+    Ok(key)
+}
+
 const ANTHROPIC_URL: &str = "https://api.anthropic.com/v1/messages";
 const ANTHROPIC_MODELS_URL: &str = "https://api.anthropic.com/v1/models";
 const ANTHROPIC_VERSION: &str = "2023-06-01";
@@ -190,12 +208,7 @@ impl LlmProvider {
             // Anthropic and Gemini always need a key.
             Backend::Anthropic | Backend::Gemini => true,
         };
-        let api_key = secrets::get(&key_name(&llm.backend))
-            .map_err(|e| LlmError::Keychain(e.to_string()))?
-            .unwrap_or_default();
-        if requires_key && api_key.is_empty() {
-            return Err(LlmError::NoApiKey);
-        }
+        let api_key = provider_key(requires_key, secrets::get(&key_name(&llm.backend)))?;
         Ok(Self {
             backend,
             api_key,
@@ -504,6 +517,24 @@ fn json_object_slice(s: &str) -> &str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn keyless_custom_endpoints_work_without_a_desktop_but_cloud_keys_fail_explicitly() {
+        let unavailable = || Err(secrets::SecretError::Keychain("unavailable".into()));
+        assert_eq!(provider_key(false, unavailable()).unwrap(), "");
+        assert!(matches!(
+            provider_key(true, unavailable()),
+            Err(LlmError::Keychain(_))
+        ));
+        assert!(matches!(
+            provider_key(true, Ok(None)),
+            Err(LlmError::NoApiKey)
+        ));
+        assert_eq!(
+            provider_key(false, Ok(Some("test-credential".into()))).unwrap(),
+            "test-credential"
+        );
+    }
     use crate::LlmConfig;
 
     #[test]

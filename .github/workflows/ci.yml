@@ -82,10 +82,18 @@ jobs:
             libxkbcommon-dev \
             libwayland-dev \
             libdbus-1-dev \
-            libsecret-1-dev
+            libsecret-1-dev \
+            gnome-keyring \
+            dbus-daemon
 
       - name: cargo clippy
         run: cargo clippy --workspace --all-targets --all-features -- -D warnings
 
       - name: cargo test
         run: cargo test --workspace --all-features
+
+      - name: Persistent OS keychain (isolated service and daemon restart)
+        if: runner.os == 'Linux'
+        run: |
+          cargo build --locked -p hyprcorrect-core --example keychain_probe
+          PYTHONDONTWRITEBYTECODE=1 python3 scripts/test-keychain-integration.py

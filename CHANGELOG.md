@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Persist Linux LLM credentials through Secret Service instead of the volatile
+  kernel keyring. Migrate still-live keys, verify writes, and show read failures
+  with a Retry control. Test persistence across a private keyring daemon restart.
+
 ## [0.6.0](https://github.com/jondkinney/hyprcorrect/compare/v0.5.0...v0.6.0) - 2026-08-29
 
 ### Fixed

@@ -173,6 +173,15 @@ Set `HYPRCORRECT_CHORD=CTRL+J` (for example) to override
 
 Run `hyprcorrect prefs` or click *Open Preferences…* in the tray.
 
+On Linux, saved LLM API keys use the desktop's persistent Secret Service
+keychain. Omarchy includes GNOME Keyring by default. Other Linux installations
+need a running Secret Service provider, such as GNOME Keyring or compatible
+KWallet; `libsecret` alone is only a client library. The collection must be
+unlocked. Preferences reports failed reads beside the key field and offers
+**Retry keychain**. Save writes and reads back the key before reporting success.
+Keys remain outside `config.toml`. Existing keys from older Linux builds are
+migrated from the kernel keyring when still available; those lost on reboot
+must be entered again. Keyless custom endpoints remain usable without a keychain.
 - **Hotkeys** — record a chord for each action by clicking the chip
   and pressing the combo (Esc cancels). The daemon temporarily
   releases its bind during capture so the chord you're recording

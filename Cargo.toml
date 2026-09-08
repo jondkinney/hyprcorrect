@@ -32,7 +32,9 @@ async-trait = "0.1"
 serde = { version = "1", features = ["derive"] }
 toml = "0.8"
 directories = "5"
-keyring = { version = "3", features = ["linux-native", "apple-native", "windows-native"] }
+# Secret Service is the durable Linux store. Keep keyutils only to migrate
+# credentials written by older builds; linux-native alone loses them on reboot.
+keyring = { version = "3", features = ["sync-secret-service", "crypto-rust", "linux-native", "apple-native", "windows-native"] }
 
 # HTTP — used by the LLM provider (Anthropic Messages API, M4) and the
 # LanguageTool HTTP provider (M5). `ureq` is sync + small (no tokio).
