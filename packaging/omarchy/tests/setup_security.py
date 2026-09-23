@@ -52,14 +52,14 @@ class SetupTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 setup.open_binary(binary)
 
-    def test_setup_executes_only_native_bash_install_with_a_pinned_descriptor(self):
+    def test_setup_executes_only_native_setup_with_a_pinned_descriptor(self):
         with tempfile.TemporaryDirectory() as directory:
             binary = Path(directory) / "hyprcorrect"
             binary.write_bytes(b"fixture")
             binary.chmod(0o700)
             def execute(path, args):
                 self.assertTrue(path.startswith("/proc/self/fd/"))
-                self.assertEqual(args, [str(binary), "input", "install", "bash"])
+                self.assertEqual(args, [str(binary), "setup"])
                 self.assertTrue(os.get_inheritable(int(path.rsplit("/", 1)[1])))
                 raise SystemExit(0)
             with mock.patch.object(os, "execv", execute), self.assertRaises(SystemExit) as result:

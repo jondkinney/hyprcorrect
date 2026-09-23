@@ -55,6 +55,8 @@ enum Section {
     Hotkeys,
     Providers,
     Behavior,
+    #[cfg(target_os = "linux")]
+    Accessibility,
     Privacy,
     About,
 }
@@ -65,6 +67,8 @@ impl Section {
             Self::Hotkeys => "Hotkeys",
             Self::Providers => "Providers",
             Self::Behavior => "Behavior",
+            #[cfg(target_os = "linux")]
+            Self::Accessibility => "Accessibility",
             Self::Privacy => "Privacy",
             Self::About => "About",
         }
@@ -75,6 +79,8 @@ impl Section {
             Self::Hotkeys,
             Self::Providers,
             Self::Behavior,
+            #[cfg(target_os = "linux")]
+            Self::Accessibility,
             Self::Privacy,
             Self::About,
         ]
@@ -130,6 +136,8 @@ struct PrefsApp {
     saved_autostart_enabled: bool,
     section: Section,
     status: Status,
+    #[cfg(target_os = "linux")]
+    desktop: crate::desktop::Panel,
     /// New-entry text for the privacy blocklist's "Add" row.
     blocklist_entry: String,
     /// Signal the singleton holder thread to shut down on close.
@@ -269,6 +277,8 @@ impl PrefsApp {
             saved_autostart_enabled: autostart_enabled,
             section,
             status: Status::default(),
+            #[cfg(target_os = "linux")]
+            desktop: crate::desktop::Panel::default(),
             blocklist_entry: String::new(),
             shutdown_tx: Some(shutdown_tx),
             raise,
@@ -857,6 +867,8 @@ impl eframe::App for PrefsApp {
         self.poll_docker_op(ctx);
         self.poll_ngram_download(ctx);
         self.poll_folder_pick(ctx);
+        #[cfg(target_os = "linux")]
+        self.desktop.poll(ctx);
         if self.section == Section::Providers {
             self.refresh_lt_status(ctx);
             self.tick_key_validation(ctx);
@@ -1103,6 +1115,8 @@ impl PrefsApp {
             Section::Hotkeys => self.hotkeys_panel(ui),
             Section::Providers => self.providers_panel(ui),
             Section::Behavior => self.behavior_panel(ui),
+            #[cfg(target_os = "linux")]
+            Section::Accessibility => self.desktop.show(ui),
             Section::Privacy => self.privacy_panel(ui),
             Section::About => self.about_panel(ui),
         }

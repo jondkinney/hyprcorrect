@@ -326,7 +326,7 @@ def run():
         change(entry.grab_focus_without_selecting)
         print("PASS: multiline and Unicode range edits preserve formatting outside the replacement", flush=True)
 
-        for replacement in (b"new\ntext", b"x" * 8193):
+        for replacement in (b"new\ntext", b"x" * 8193, ("😀" * 4097).encode()):
             change(lambda: (entry.set_text("one teh three"), entry.set_position(7)))
             child = helper()
             children.append(child)
@@ -337,14 +337,26 @@ def run():
             change(lambda: errors.append("invalid replacement changed input") if entry.get_text() != "one teh three" else None)
         print("PASS: oversized and multiline replacements fail before changing the field", flush=True)
 
-        for configure in (lambda: entry.select_region(0, 3), lambda: (entry.select_region(0, 0), entry.set_visibility(False))):
-            change(configure)
+        for configure in (lambda: entry.select_region(0, 3),
+                          lambda: entry.set_visibility(False),
+                          lambda: entry.set_editable(False),
+                          lambda: entry.set_sensitive(False)):
+            change(lambda: (entry.set_visibility(True), entry.set_editable(True),
+                            entry.set_sensitive(True), entry.grab_focus_without_selecting(),
+                            entry.set_text("one teh three"), entry.set_position(7), configure()))
             child = helper()
             children.append(child)
-            assert frame(child) == b"0\0\0", "selected/password text must not be acquired"
-            child.stdin.close()
-            child.wait(timeout=3)
-        print("PASS: existing selections and password fields are refused", flush=True)
+            assert child.wait(timeout=3) != 0, "unsupported field was acquired as an empty editor"
+            assert child.stdout.read(32801) == b"", "unsupported field exposed a snapshot"
+        print("PASS: selected, password, read-only and disabled fields fail acquisition", flush=True)
+
+        change(lambda: (entry.set_sensitive(True), entry.grab_focus_without_selecting(), entry.set_text("")))
+        child = helper()
+        children.append(child)
+        assert frame(child) == b"0\0\0", "a real empty editor must still be acquired"
+        child.stdin.close()
+        child.wait(timeout=3)
+        print("PASS: actual empty editors remain distinct from unavailable fields", flush=True)
         if os.environ.get("HYPRCORRECT_TEST_DESKTOP") == "1":
             daemon_checks()
     except BaseException as error:

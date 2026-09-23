@@ -22,6 +22,39 @@ pub fn install(executable: &Path) -> io::Result<PathBuf> {
     Ok(directory)
 }
 
+/// Check all enabled automatic launchers as data, using the same generated
+/// content and file permissions as installation. Never launches a TUI.
+pub fn configured(executable: &Path) -> io::Result<bool> {
+    let catalog = Catalog::load().map_err(io::Error::other)?;
+    configured_at(&directory()?, executable, &catalog)
+}
+
+fn script(app: &str, executable: &str, directory: &str) -> io::Result<String> {
+    let script = format!(
+        "{HEADER}HYPRCORRECT_LAUNCHER_DIR={directory} exec {executable} input run --auto -- {app} \"$@\"\n"
+    );
+    if script.len() > MAX_LAUNCHER_BYTES {
+        return Err(io::Error::other("agent launcher exceeds its size limit"));
+    }
+    Ok(script)
+}
+
+fn configured_at(directory: &Path, executable: &Path, catalog: &Catalog) -> io::Result<bool> {
+    let quoted_executable = quote_executable(executable)?;
+    let quoted_directory = quote_executable(directory)?;
+    for app in catalog.automatic_commands() {
+        let expected = script(app, &quoted_executable, &quoted_directory)?;
+        let Some(actual) = secure_fs::read_limited(&directory.join(app), MAX_LAUNCHER_BYTES)?
+        else {
+            return Ok(false);
+        };
+        if actual.bytes != expected.as_bytes() || actual.identity.permissions() != 0o700 {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 fn install_at(directory: &Path, executable: &Path, catalog: &Catalog) -> io::Result<()> {
     let quoted_executable = quote_executable(executable)?;
     let quoted_directory = quote_executable(directory)?;
@@ -32,12 +65,7 @@ fn install_at(directory: &Path, executable: &Path, catalog: &Catalog) -> io::Res
     }
     secure_fs::ensure_private_directory(directory, true)?;
     for app in catalog.automatic_commands() {
-        let script = format!(
-            "{HEADER}HYPRCORRECT_LAUNCHER_DIR={quoted_directory} exec {quoted_executable} input run --auto -- {app} \"$@\"\n"
-        );
-        if script.len() > MAX_LAUNCHER_BYTES {
-            return Err(io::Error::other("agent launcher exceeds its size limit"));
-        }
+        let script = script(app, &quoted_executable, &quoted_directory)?;
         let path = directory.join(app);
         let old = secure_fs::read_limited(&path, MAX_LAUNCHER_BYTES)?;
         if let Some(old) = &old {
@@ -88,7 +116,11 @@ mod tests {
         secure_fs::ensure_private_directory(&temp, true).unwrap();
         let directory = temp.join("bin");
         let catalog = Catalog::load_at(&temp.join("profiles.toml")).unwrap();
+        assert!(!configured_at(&directory, Path::new("/test/it's hyprcorrect"), &catalog).unwrap());
+        assert!(!directory.exists());
         install_at(&directory, Path::new("/test/it's hyprcorrect"), &catalog).unwrap();
+        assert!(configured_at(&directory, Path::new("/test/it's hyprcorrect"), &catalog).unwrap());
+        assert!(!configured_at(&directory, Path::new("/test/relocated"), &catalog).unwrap());
         let codex = directory.join("codex");
         let original = std::fs::read(&codex).unwrap();
         assert!(String::from_utf8_lossy(&original).contains("'/test/it'\\''s hyprcorrect'"));
@@ -99,10 +131,12 @@ mod tests {
         install_at(&directory, Path::new("/test/it's hyprcorrect"), &catalog).unwrap();
         assert_eq!(std::fs::read(&codex).unwrap(), original);
         std::fs::write(&codex, "user command").unwrap();
+        assert!(!configured_at(&directory, Path::new("/test/it's hyprcorrect"), &catalog).unwrap());
         assert!(install_at(&directory, Path::new("/test/new"), &catalog).is_err());
         assert_eq!(std::fs::read(&codex).unwrap(), b"user command");
         std::fs::remove_file(&codex).unwrap();
         symlink(directory.join("claude"), &codex).unwrap();
+        assert!(configured_at(&directory, Path::new("/test/it's hyprcorrect"), &catalog).is_err());
         assert!(install_at(&directory, Path::new("/test/new"), &catalog).is_err());
         std::fs::remove_dir_all(temp).unwrap();
     }

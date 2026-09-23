@@ -44,6 +44,38 @@ pub struct Outcome {
     pub backup: Option<PathBuf>,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub enum Status {
+    Missing,
+    Configured,
+    NeedsRepair,
+}
+
+/// Inspect the saved managed block without executing or writing the profile.
+/// This cannot establish whether an existing shell has sourced the block, or
+/// whether earlier user code returns before it. Manual integrations aren't claimed.
+pub fn status(shell: Shell) -> io::Result<Status> {
+    let executable = std::env::current_exe()?;
+    std::fs::metadata(&executable).map_err(|_| {
+        invalid("reopen Preferences before checking shell integration after an update")
+    })?;
+    status_at(&shell.profile()?, shell, &executable)
+}
+
+fn status_at(profile: &Path, shell: Shell, executable: &Path) -> io::Result<Status> {
+    let Some(snapshot) = secure_fs::read_limited(profile, MAX_PROFILE_BYTES)? else {
+        return Ok(Status::Missing);
+    };
+    let Some(range) = marked_range(&snapshot.bytes)? else {
+        return Ok(Status::Missing);
+    };
+    Ok(if snapshot.bytes[range] == block(shell, executable)? {
+        Status::Configured
+    } else {
+        Status::NeedsRepair
+    })
+}
+
 pub fn configure(shell: Shell, install: bool) -> io::Result<Outcome> {
     let executable = install.then(std::env::current_exe).transpose()?;
     if let Some(path) = &executable {
@@ -190,6 +222,49 @@ mod tests {
         fn drop(&mut self) {
             fs::remove_dir_all(&self.0).unwrap();
         }
+    }
+
+    #[test]
+    fn status_distinguishes_missing_current_and_changed_blocks_without_writes() {
+        let dir = Directory::new();
+        let profile = dir.profile();
+        let exe = Path::new("/test/hyprcorrect");
+        assert_eq!(
+            status_at(&profile, Shell::Bash, exe).unwrap(),
+            Status::Missing
+        );
+        assert!(!profile.exists());
+        // Profiles are only read as data: even commands before the block aren't run.
+        fs::write(&profile, b"exit 1\n").unwrap();
+        assert_eq!(
+            status_at(&profile, Shell::Bash, exe).unwrap(),
+            Status::Missing
+        );
+        configure_at(&profile, Shell::Bash, Some(exe)).unwrap();
+        let before = fs::read(&profile).unwrap();
+        let modified = fs::metadata(&profile).unwrap().modified().unwrap();
+        assert_eq!(
+            status_at(&profile, Shell::Bash, exe).unwrap(),
+            Status::Configured
+        );
+        assert_eq!(
+            status_at(&profile, Shell::Zsh, exe).unwrap(),
+            Status::NeedsRepair
+        );
+        assert_eq!(
+            status_at(&profile, Shell::Bash, Path::new("/new/app")).unwrap(),
+            Status::NeedsRepair
+        );
+        assert_eq!(fs::read(&profile).unwrap(), before);
+        assert_eq!(
+            fs::metadata(&profile).unwrap().modified().unwrap(),
+            modified
+        );
+        fs::write(&profile, format!("\n{BEGIN}\n")).unwrap();
+        assert!(status_at(&profile, Shell::Bash, exe).is_err());
+        fs::remove_file(&profile).unwrap();
+        symlink(dir.0.join("elsewhere"), &profile).unwrap();
+        assert!(status_at(&profile, Shell::Bash, exe).is_err());
     }
 
     #[test]

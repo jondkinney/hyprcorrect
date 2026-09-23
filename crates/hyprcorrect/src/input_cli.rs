@@ -297,7 +297,7 @@ pub fn refresh_agent_editors() -> Result<(), String> {
     Ok(())
 }
 
-fn setup(shell: Shell, install: bool) -> Result<(), String> {
+pub(crate) fn setup(shell: Shell, install: bool) -> Result<(), String> {
     use hyprcorrect_core::shell_setup;
     let shell = match shell {
         Shell::Bash => shell_setup::Shell::Bash,

@@ -11,6 +11,8 @@
 mod apps;
 #[cfg(target_os = "linux")]
 pub mod autostart;
+#[cfg(target_os = "linux")]
+mod desktop;
 mod docker;
 pub mod icon;
 mod ngrams;

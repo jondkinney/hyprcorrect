@@ -392,10 +392,10 @@ class CommandLaunchers(Fixture):
         if shell == "zsh" and not ZSH:
             self.skipTest("Zsh is not installed")
         if install:
-            # The explicit installer must create the same usable normal command
-            # in a disposable HOME, including when run twice.
+            # Test the shell installer without a desktop bus. The combined
+            # Omarchy setup entry point has its own private-session test.
             for _ in range(2):
-                subprocess.run([str(ROOT / "setup"), "--binary", str(BINARY)], env=self.env,
+                subprocess.run([str(BINARY), "input", "install", shell], env=self.env,
                                capture_output=True, check=True, timeout=5)
             rc = self.root / ".bashrc"
             self.assertTrue(rc.exists())
@@ -682,7 +682,7 @@ class InstalledAgents(Fixture):
             '[model_providers.probe]\nname="probe"\nbase_url="http://127.0.0.1:9/v1"\n'
             'wire_api="responses"\nrequires_openai_auth=false\n')
         args = ["--yolo", "--no-alt-screen", "--cd", str(self.root)] if app == "codex" else ["--bare"]
-        subprocess.run([str(ROOT / "setup"), "--binary", str(BINARY)], env=env,
+        subprocess.run([str(BINARY), "input", "install", "bash"], env=env,
                        capture_output=True, check=True, timeout=5)
         env["PATH"] = str(self.root / "hyprcorrect/bin") + os.pathsep + env["PATH"]
         command = ["/usr/bin/env", app, *args]
