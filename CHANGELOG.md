@@ -37,6 +37,38 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Verify a connection to the actual accessibility bus during desktop status
+  checks. A discovery service returning a stale socket now reports an error
+  instead of showing the desktop as ready.
+- Correct text beside embedded images, including Slack's emoji images, without
+  replacing the images. Keep the editable parent at a caret immediately before
+  an inline image, and refuse edits that cross, remove or introduce object markers.
+- Traverse deeply nested web editors: X's composer is over 40 accessibility
+  levels deep and was excluded by the former 32-level limit. Allow up to 128
+  levels while retaining the same total time/object bounds; cover nested modal
+  composers with the reported sentence.
+- Select and retain the active accessible window before finding its editor.
+  Chromium browser and webapp windows share a process and can retain focused
+  background fields; those fields no longer cause false empty snapshots or
+  consume the active window's lookup budget. Revalidate window identity on apply.
+- Activate lazy accessibility bridges on demand and wait for their focused
+  field within the existing lookup limits; cover Brave without a pre-existing
+  accessibility client. No keyboard/text-event subscription or history is used.
+- Handle GTK 4 editable states, focused Qt containers, explicit insertion-caret
+  placement and Qt's UTF-16 insertion length. Refuse common masked values even
+  when an entry omits its password role.
+- Decode Gecko's Unicode accessibility padding and use verified paste for its
+  nonfunctional EditableText operations and spreadsheet cell commit handling.
+- Follow actual accessibility caret links into block editors, retaining both
+  the focused editor and paragraph identity and verifying selected bytes before
+  replacement. Refuse another identical paragraph or a cross-block selection.
+- Accept LibreOffice Writer's focused editable paragraphs without requiring
+  the optional `SENSITIVE` state. Derive Unicode/UTF-16 offsets from the actual
+  accessible text and count, including newly inserted emoji, and keep failed
+  acquisitions distinct from genuinely empty fields. Continue past inaccessible
+  sibling branches; add desktop and isolated-display Writer regression tests.
+- Report unavailable desktop text access without claiming the field itself is
+  uneditable; cover Chromium address-bar corrections in the browser fixture.
 - Keep the Fcitx D-Bus helper within its memory limit on larger machines by
   sharing the async-io runtime with the tray instead of starting a CPU-sized
   Tokio worker pool. Exercise the protocol with a large worker-count setting.

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Test actual Chromium Wayland fields with AT-SPI and the installed Fcitx addon.
+"""Test Chromium address-bar and page fields with AT-SPI and the Fcitx addon.
 
 Uses an isolated browser profile, a local fixture and synthetic text only.
 Requires Hyprland, Chromium, python-websockets and the user Fcitx addon.
@@ -45,6 +45,8 @@ def frame(child):
 def main():
     children = []
     clipboard = None
+    browser_binary = os.environ.get("HYPRCORRECT_TEST_BROWSER", "/usr/bin/chromium")
+    browser_name = Path(browser_binary).stem.capitalize()
     with tempfile.TemporaryDirectory(prefix="hyprcorrect-browser-test-") as directory:
         root = Path(directory)
         app_id = "hyprcorrect-browser-test-" + str(os.getpid())
@@ -54,13 +56,13 @@ def main():
 <h1>Hyprcorrect input verification</h1><input id="word"><textarea id="sentence" rows="4"></textarea>
 <div id="rich" contenteditable><b>Keep this formatting.</b> one teh tail</div>
 <input id="other"><script>window.edits=0;document.addEventListener('input',()=>edits++);</script>'''.replace("<title>Hyprcorrect verification</title>", "<title>" + app_id + "</title>"))
-        browser = subprocess.Popen(["/usr/bin/chromium", "--user-data-dir=" + str(root / "profile"),
+        browser = subprocess.Popen([browser_binary, "--user-data-dir=" + str(root / "profile"),
                                     "--no-first-run", "--no-default-browser-check", "--disable-background-networking",
                                     "--password-store=basic",
-                                    "--disable-extensions", "--disable-sync", "--remote-debugging-port=0",
+                                    "--disable-extensions", "--disable-sync", "--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE localhost", "--remote-debugging-port=0",
                                     "--ozone-platform=wayland", "--force-renderer-accessibility",
                                     "--enable-wayland-ime", "--wayland-text-input-version=" + os.environ.get("HYPRCORRECT_TEST_TEXT_INPUT_VERSION", "3"),
-                                    "--class=" + app_id, "--app=" + fixture.as_uri()],
+                                    "--class=" + app_id, "--new-window", fixture.as_uri()],
                                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         try:
             def start_clipboard():
@@ -106,7 +108,7 @@ def main():
                 active = None
                 while time.monotonic() < deadline:
                     candidate = hypr("activewindow")
-                    if candidate.get("title") == app_id:
+                    if candidate.get("class") == app_id and candidate.get("pid") == browser.pid:
                         active = candidate
                         break
                     time.sleep(.05)
@@ -132,6 +134,51 @@ def main():
                     children.append(child)
                     return child
 
+                # Browser chrome is outside the page DOM. Seed only this
+                # disposable window's real omnibox, without submitting a URL
+                # or search, then exercise the same native field transaction.
+                for text, cursor, corrected in [
+                    ("one teh suffix", 7, "one the suffix"),
+                    ("one teh suffix", 7, "one those suffix"),
+                    ("First. teh next. tail", 16, "First. the next. tail"),
+                ]:
+                    focused()
+                    review.key(address, "l", "CTRL")
+                    for character in text:
+                        key = {" ": "space", ".": "period"}.get(character, character.lower())
+                        review.key(address, key, "SHIFT" if character.isupper() else "")
+                    for _ in text[cursor:]:
+                        review.key(address, "Left")
+                    time.sleep(.2)
+                    start_clipboard()
+                    child = helper()
+                    observed = frame(child)
+                    assert observed == (text, cursor), (observed, text, cursor)
+                    desired_cursor = cursor + len(corrected) - len(text)
+                    child.stdin.write(str(desired_cursor).encode() + b"\0" + corrected.encode() + b"\0")
+                    child.stdin.flush()
+                    assert frame(child) == (corrected, desired_cursor)
+                    assert child.wait(timeout=3) == 0
+                    restore_clipboard()
+                    focused()
+                    # A fresh reader must observe the accepted edit and caret.
+                    check = helper()
+                    assert frame(check) == (corrected, desired_cursor)
+                    check.stdin.close()
+                    check.wait(timeout=3)
+                    assert evaluate("location.href") == fixture.as_uri(), "omnibox text was submitted"
+                review.key(address, "Escape")
+                print("PASS: " + browser_name + " address-bar word/sentence edits preserve the suffix without submitting", flush=True)
+                # Escape dismisses suggestions but keeps focus in the omnibox.
+                # Cycle through browser panes until the page owns focus before
+                # seeding its editable controls (toolbars can add extra stops).
+                for _ in range(4):
+                    if evaluate("document.hasFocus()"):
+                        break
+                    review.key(address, "F6")
+                    time.sleep(.1)
+                assert evaluate("document.hasFocus()"), "test page did not receive focus"
+
                 for field, text, cursor, corrected in [
                     ("word", "one teh three", 7, "one the three"),
                     ("sentence", "Previous line\nFirst. teh next. tail", 29, "Previous line\nFirst. the next. tail"),
@@ -143,7 +190,8 @@ def main():
                     before = evaluate("edits")
                     child = helper()
                     expected_cursor = len(text[:cursor].encode())
-                    assert frame(child) == (text, expected_cursor)
+                    observed = frame(child)
+                    assert observed == (text, expected_cursor), (field, observed, expected_cursor)
                     focused()
                     child.stdin.write(str(expected_cursor).encode() + b"\0" + corrected.encode() + b"\0")
                     child.stdin.flush()
@@ -159,7 +207,7 @@ def main():
                     assert subprocess.check_output(["/usr/bin/wl-paste", "--no-newline"], timeout=2) == b"Hyprcorrect clipboard preservation fixture"
                     assert set(subprocess.check_output(["/usr/bin/wl-paste", "--list-types"], timeout=2).splitlines()) == set(clip_types.splitlines())
                     restore_clipboard()
-                print("PASS: Chromium word, Unicode and multiline sentence edits emit input events and preserve the suffix", flush=True)
+                print("PASS: " + browser_name + " word, Unicode and multiline sentence edits emit input events and preserve the suffix", flush=True)
 
                 focused()
                 evaluate("{const e=document.getElementById('rich');e.focus();const r=document.createRange();r.setStart(e.lastChild,8);r.collapse(true);getSelection().removeAllRanges();getSelection().addRange(r);}")
@@ -178,7 +226,7 @@ def main():
                 time.sleep(.2)
                 assert evaluate("document.getElementById('rich').innerText") == rich
                 restore_clipboard()
-                print("PASS: Chromium rich-text formatting, native undo and all clipboard MIME formats survive replacement", flush=True)
+                print("PASS: " + browser_name + " rich-text formatting, native undo and all clipboard MIME formats survive replacement", flush=True)
 
                 seed("word", "one teh three", 7)
                 child = helper()
@@ -188,7 +236,7 @@ def main():
                 assert child.wait(timeout=3) != 0
                 assert evaluate("document.getElementById('word').value") == "one teh three"
                 assert evaluate("document.getElementById('other').value") == "one teh three"
-                print("PASS: Chromium refuses another focused field with identical text", flush=True)
+                print("PASS: " + browser_name + " refuses another focused field with identical text", flush=True)
 
                 start_clipboard()
                 nested = subprocess.Popen([BINARY, "input", "clipboard"], stdin=subprocess.PIPE,
@@ -209,6 +257,27 @@ def main():
                 assert frame(clipboard) == ("", 0), "parent EOF did not restore the original clipboard"
                 clipboard.stdout.close(); clipboard.stderr.close(); clipboard = None
                 print("PASS: clipboard ownership changes are detected and parent cancellation restores the original offer", flush=True)
+        except Exception:
+            if os.environ.get('HYPRCORRECT_DEBUG_INPUT'):
+                import gi
+                gi.require_version('Atspi', '2.0')
+                from gi.repository import Atspi
+                Atspi.init(); Atspi.set_timeout(150,150)
+                desktop=Atspi.get_desktop(0)
+                for index in range(desktop.get_child_count()):
+                    app=desktop.get_child_at_index(index)
+                    print('AX application',app.get_name(),app.get_process_id(),'expected',browser.pid,flush=True)
+                    if app.get_process_id()!=browser.pid:continue
+                    stack=[app];visited=0
+                    while stack and visited<4096:
+                        obj=stack.pop();visited+=1;obj.clear_cache()
+                        states=obj.get_state_set().get_states()
+                        if Atspi.StateType.FOCUSED in states:
+                            print('AX focus',obj.get_role_name(),[v.value_nick for v in states],flush=True)
+                        n=obj.get_child_count()
+                        if 0<=n<=2048:stack.extend(obj.get_child_at_index(i) for i in range(n))
+                    print('AX visited',visited,flush=True)
+            raise
         finally:
             if clipboard is not None:
                 if clipboard.poll() is None:
