@@ -10,6 +10,9 @@ license=('MIT' 'Apache-2.0')
 # so AUR helpers don't prompt for it on install.
 options=(!debug)
 depends=(
+    'at-spi2-core'    # desktop text/caret access
+    'gsettings-desktop-schemas' # persistent toolkit accessibility setup
+    'python'         # explicit setup entry point and TUI bridge
     'dbus'            # synchronous Secret Service client
     'fontconfig'
     'freetype2'
@@ -26,7 +29,6 @@ makedepends=(
 optdepends=(
     'gnome-keyring: persistent LLM credential storage (or another Secret Service provider)'
     'polkit: authenticate explicit Docker actions when the system socket is restricted'
-    'at-spi2-core: direct editing of supported desktop text fields'
 )
 source=("$pkgname-$pkgver.tar.gz::https://github.com/jondkinney/$pkgname/archive/refs/tags/v$pkgver.tar.gz")
 sha256sums=('SKIP')

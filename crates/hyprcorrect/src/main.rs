@@ -17,6 +17,8 @@ mod agent_file;
 #[cfg(target_os = "linux")]
 mod desktop_input;
 #[cfg(target_os = "linux")]
+mod desktop_setup;
+#[cfg(target_os = "linux")]
 mod fcitx;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod input_cli;
@@ -42,6 +44,18 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Enable desktop accessibility and shell/TUI correction integration.
+    #[cfg(target_os = "linux")]
+    Setup {
+        #[arg(long, value_enum, default_value = "bash")]
+        shell: input_cli::Shell,
+    },
+    /// Configure, check, or remove desktop accessibility launch settings.
+    #[cfg(target_os = "linux")]
+    Desktop {
+        #[command(subcommand)]
+        command: desktop_setup::Command,
+    },
     /// Correct an editor-owned input buffer, or print Bash/Zsh integration.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     Input {
@@ -134,6 +148,17 @@ fn main() {
         Some(Command::Review) => hyprcorrect_ui::run_review(),
         Some(Command::Prefs) => hyprcorrect_ui::run_preferences(),
         Some(Command::InstallDesktop) => run_install_desktop(),
+        #[cfg(target_os = "linux")]
+        Some(Command::Setup { shell }) => {
+            let desktop = desktop_setup::setup();
+            let shell = input_cli::setup(shell, true);
+            if let Err(error) = desktop.and(shell) {
+                eprintln!("hyprcorrect setup: {error}");
+                std::process::exit(1);
+            }
+        }
+        #[cfg(target_os = "linux")]
+        Some(Command::Desktop { command }) => desktop_setup::run(command),
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         Some(Command::Input { command }) => input_cli::run(command),
         #[cfg(target_os = "linux")]
@@ -1126,8 +1151,8 @@ fn correct_focused_input(
         desktop_input::Session::acquire(desktop_input::Kind::Accessibility, focus.pid)
     else {
         notify_info(
-            "Input not supported",
-            "This field does not expose editable text. Use a supported shell, agent, or accessible text field.",
+            "Text access unavailable",
+            "Hyprcorrect couldn't read the focused field through accessibility. The connection may be unavailable, or accessibility may be disabled or unsupported by this app.",
         );
         return;
     };

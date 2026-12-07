@@ -90,6 +90,8 @@ jobs:
             libfcitx5core-dev \
             python3-gi \
             gnome-keyring \
+            at-spi2-core \
+            gsettings-desktop-schemas \
             dbus-daemon
 
       - name: cargo clippy
@@ -105,6 +107,7 @@ jobs:
           python3 scripts/test-input-integration.py
           PYTHONDONTWRITEBYTECODE=1 python3 scripts/test-agent-integration.py
           PYTHONDONTWRITEBYTECODE=1 python3 packaging/omarchy/tests/setup_security.py
+          PYTHONDONTWRITEBYTECODE=1 python3 scripts/test-desktop-setup.py
 
       - name: Persistent OS keychain (isolated service and daemon restart)
         if: runner.os == 'Linux'
