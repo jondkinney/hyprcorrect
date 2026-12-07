@@ -171,7 +171,7 @@ fn context_edit(original: &Snapshot, desired: &Snapshot, context: &Snapshot) -> 
 
 pub fn helper(pid: u32) -> Result<(), String> {
     super::desktop_input::limit_helper()?;
-    if pid != 0 && !super::backend::focus::query_active_window().is_some_and(|f| f.pid == pid) {
+    if pid != 0 && super::backend::focus::query_active_window().is_none_or(|f| f.pid != pid) {
         return Err("input focus changed".into());
     }
     let mut client = Client::acquire()?;

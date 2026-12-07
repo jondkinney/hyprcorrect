@@ -29,7 +29,7 @@ pub fn wait_for_input_focus(address: &str) -> Result<(), EmitError> {
     if !capture::wait_mods_clear(Duration::from_millis(MODS_CLEAR_TIMEOUT_MS)) {
         return Err(EmitError::ModifiersHeld);
     }
-    if !super::focus::query_active_window().is_some_and(|focus| focus.address == address) {
+    if super::focus::query_active_window().is_none_or(|focus| focus.address != address) {
         return Err(EmitError::FocusChanged);
     }
     Ok(())
