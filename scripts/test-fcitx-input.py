@@ -135,7 +135,7 @@ def main():
         assert address.startswith("unix:"), "unexpected private bus address"
         env["DBUS_SESSION_BUS_ADDRESS"] = address
         with open(Path(directory) / "fcitx.log", "w+") as log:
-            server = subprocess.Popen(["/usr/bin/fcitx5", "--disable=all", "--enable=keyboard,dbus,dbusfrontend,hyprcorrect", "-k"],
+            server = subprocess.Popen(["/usr/bin/fcitx5", "--disable=all", "--enable=keyboard,dbus,dbusfrontend,hyprcorrect", "--keep"],
                                       env=env, stdout=log, stderr=log)
             try:
                 connection = connect(address)
