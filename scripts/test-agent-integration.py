@@ -315,9 +315,10 @@ class AgentTests(Fixture):
         (inherited / "codex").chmod(0o700)
         search = os.pathsep.join(str(path) for path in (aliases, shims, inherited, originals))
         with patch.dict(os.environ, PATH=search, HYPRCORRECT_LAUNCHER_DIR=str(shims)):
-            path, descriptor = AGENT.executable("codex")
+            path, descriptor, invoked = AGENT.executable("codex")
             try:
                 self.assertEqual(path, str(originals / "codex"))
+                self.assertEqual(invoked, str(originals / "codex"))
                 self.assertEqual(os.fstat(descriptor).st_ino, (originals / "codex").stat().st_ino)
             finally:
                 os.close(descriptor)
@@ -392,10 +393,10 @@ class CommandLaunchers(Fixture):
         if shell == "zsh" and not ZSH:
             self.skipTest("Zsh is not installed")
         if install:
-            # The explicit installer must create the same usable normal command
-            # in a disposable HOME, including when run twice.
+            # Test the shell installer without a desktop bus. The combined
+            # Omarchy setup entry point has its own private-session test.
             for _ in range(2):
-                subprocess.run([str(ROOT / "setup"), "--binary", str(BINARY)], env=self.env,
+                subprocess.run([str(BINARY), "input", "install", shell], env=self.env,
                                capture_output=True, check=True, timeout=5)
             rc = self.root / ".bashrc"
             self.assertTrue(rc.exists())
@@ -530,6 +531,41 @@ class CommandLaunchers(Fixture):
                                 env=self.env, capture_output=True, timeout=3)
         self.assertNotEqual(result.returncode, 0)
         self.assertIn(b"--editor-key", result.stderr)
+
+    def test_symlinked_commands_keep_their_name_and_children_skip_our_launchers(self):
+        # mise shims and command wrappers are symlinks to one binary that picks
+        # the tool from argv[0], and a wrapper looks the CLI up again by name.
+        # Python stands in for that binary: sys.orig_argv[0] is the name it got.
+        launchers, wrappers = self.root / "launchers", self.root / "wrappers"
+        for directory in (launchers, wrappers):
+            directory.mkdir(mode=0o700)
+        (launchers / "codex").write_bytes(AGENT.LAUNCHER_HEADER + b"exit 1\n")
+        (launchers / "codex").chmod(0o700)
+        (wrappers / "codex").symlink_to(os.path.realpath("/usr/bin/python3"))
+        seen = self.root / "seen"
+        probe = ("import json,os,pathlib,sys; pathlib.Path(os.environ['HC_SEEN'])"
+                 ".write_text(json.dumps([sys.orig_argv[0], os.environ['PATH']]))")
+        env = dict(self.env, HC_SEEN=str(seen), HYPRCORRECT_LAUNCHER_DIR=str(launchers),
+                   PATH=os.pathsep.join([str(launchers), str(wrappers), f"{launchers}/", os.environ["PATH"]]))
+        command = [str(BINARY), "input", "run", "--auto", "--", "codex", "-I", "-c", probe]
+
+        def check(mode):
+            argv0, path = json.loads(seen.read_text())
+            entries = path.split(os.pathsep)
+            self.assertEqual(argv0, str(wrappers / "codex"), mode)
+            self.assertIn(str(wrappers), entries, mode)
+            self.assertFalse({str(launchers), f"{launchers}/"} & set(entries), mode)
+            seen.unlink()
+
+        subprocess.run(command, env=env, stdin=subprocess.DEVNULL, capture_output=True, check=True, timeout=10)
+        check("passthrough")
+        term = Terminal(command, env, self.root)
+        self.addCleanup(term.close)
+        deadline = time.monotonic() + 5
+        while not seen.exists() and time.monotonic() < deadline:
+            term.drain(0.1)
+        self.assertTrue(seen.exists(), bytes(term.output[-1000:]))
+        check("terminal")
 
 
 class TerminalAdapters(Fixture):
@@ -682,7 +718,7 @@ class InstalledAgents(Fixture):
             '[model_providers.probe]\nname="probe"\nbase_url="http://127.0.0.1:9/v1"\n'
             'wire_api="responses"\nrequires_openai_auth=false\n')
         args = ["--yolo", "--no-alt-screen", "--cd", str(self.root)] if app == "codex" else ["--bare"]
-        subprocess.run([str(ROOT / "setup"), "--binary", str(BINARY)], env=env,
+        subprocess.run([str(BINARY), "input", "install", "bash"], env=env,
                        capture_output=True, check=True, timeout=5)
         env["PATH"] = str(self.root / "hyprcorrect/bin") + os.pathsep + env["PATH"]
         command = ["/usr/bin/env", app, *args]
