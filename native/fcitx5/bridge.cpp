@@ -9,7 +9,12 @@
 #include <fcitx/userinterface.h>
 #include <fcitx-utils/dbus/objectvtable.h>
 #include <fcitx-utils/event.h>
+// Newer Fcitx5 moved the event-source types out of event.h into this header.
+// Older releases (Ubuntu 24.04 ships 5.1.7) do not have it, and keep them in
+// event.h.
+#if __has_include(<fcitx-utils/eventloopinterface.h>)
 #include <fcitx-utils/eventloopinterface.h>
+#endif
 #include <fcitx-utils/unixfd.h>
 #include <fcitx-utils/utf8.h>
 #include <dbus_public.h>

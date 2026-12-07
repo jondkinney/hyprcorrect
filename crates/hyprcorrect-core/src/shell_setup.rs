@@ -385,6 +385,25 @@ mod tests {
         use std::process::Command;
         use std::time::Duration;
 
+        // The Bash integration needs Bash 4: its widgets read READLINE_LINE,
+        // and Bash 3.2 (macOS's /bin/bash) reads nothing from the block's
+        // `source <(...)`. There is nothing to load there, so nothing to test.
+        let major = Command::new("/bin/bash")
+            .args([
+                "--noprofile",
+                "--norc",
+                "-c",
+                "printf %s \"${BASH_VERSINFO[0]}\"",
+            ])
+            .output()
+            .ok()
+            .and_then(|out| String::from_utf8(out.stdout).ok())
+            .and_then(|text| text.trim().parse::<u32>().ok());
+        if major.is_none_or(|major| major < 4) {
+            eprintln!("skipped: /bin/bash is older than Bash 4 ({major:?})");
+            return;
+        }
+
         let dir = Directory::new();
         let binary = dir.0.join("app ' $(false) `false`");
         fs::write(&binary, b"#!/bin/sh\n[ \"$1 $2 $3\" = 'input init bash' ] || exit 1\nprintf '%s\\n' 'HYPRCORRECT_SETUP_TEST_LOADED=1'\n").unwrap();
