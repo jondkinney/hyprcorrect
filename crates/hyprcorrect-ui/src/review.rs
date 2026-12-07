@@ -1864,18 +1864,17 @@ mod tests {
     fn both_review_modes_paint_paired_words_at_the_same_card_positions() {
         fn text_shapes(shape: &egui::Shape, texts: &mut Vec<(String, egui::Pos2)>) {
             match shape {
-                egui::Shape::Text(text) => {
-                    // Separator-only painting has an invisible word; check
-                    // the real TextEdit glyphs instead of that placeholder.
+                // Separator-only painting has an invisible word; check
+                // the real TextEdit glyphs instead of that placeholder.
+                egui::Shape::Text(text)
                     if text
                         .galley
                         .job
                         .sections
                         .first()
-                        .is_some_and(|s| s.format.color != egui::Color32::TRANSPARENT)
-                    {
-                        texts.push((text.galley.job.text.clone(), text.pos));
-                    }
+                        .is_some_and(|s| s.format.color != egui::Color32::TRANSPARENT) =>
+                {
+                    texts.push((text.galley.job.text.clone(), text.pos));
                 }
                 egui::Shape::Vec(shapes) => {
                     for shape in shapes {
