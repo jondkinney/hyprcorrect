@@ -88,6 +88,18 @@ pub fn remove_file(path: &Path) -> io::Result<()> {
     imp::remove_file(path)
 }
 
+/// Remove only the owned regular file whose revision the caller inspected.
+#[cfg(unix)]
+pub fn remove_file_checked(path: &Path, expected: FileIdentity) -> io::Result<()> {
+    imp::remove_file_checked(path, expected)
+}
+
+/// Hold a nonblocking advisory lock on a pinned, owned regular file.
+#[cfg(unix)]
+pub fn lock_file(path: &Path) -> io::Result<File> {
+    imp::lock_file(path)
+}
+
 /// Create if needed, then validate an owner-only directory without following
 /// symbolic-link path components.
 pub fn ensure_private_directory(path: &Path, create: bool) -> io::Result<()> {
@@ -264,6 +276,43 @@ mod imp {
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
             Err(error) => Err(error),
         }
+    }
+
+    pub(super) fn remove_file_checked(path: &Path, expected: FileIdentity) -> io::Result<()> {
+        let (directory, name) = open_parent(path, false, true)?;
+        let file = open_regular_at(&directory, &name)?;
+        if validate_regular(&file, false)? != expected {
+            return Err(io::Error::other("file changed before removal"));
+        }
+        verify_destination(&directory, &name, Some(expected))?;
+        unlink_at(&directory, &name)?;
+        directory.sync_all()
+    }
+
+    pub(super) fn lock_file(path: &Path) -> io::Result<File> {
+        let (directory, name) = open_parent(path, true, true)?;
+        let fd = unsafe {
+            libc::openat(
+                directory.as_raw_fd(),
+                name.as_ptr(),
+                libc::O_RDWR
+                    | libc::O_CREAT
+                    | libc::O_NOFOLLOW
+                    | libc::O_NONBLOCK
+                    | libc::O_CLOEXEC,
+                0o600 as libc::c_uint,
+            )
+        };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let file = unsafe { File::from_raw_fd(fd) };
+        let identity = validate_regular(&file, false)?;
+        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+            return Err(io::Error::other("another setup operation is running"));
+        }
+        verify_destination(&directory, &name, Some(identity))?;
+        Ok(file)
     }
 
     pub(super) fn ensure_private_directory(path: &Path, create: bool) -> io::Result<()> {

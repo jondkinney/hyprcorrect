@@ -1,5 +1,5 @@
 #!/usr/bin/python3
-"""Finish Omarchy plugin setup by enabling Bash integration explicitly."""
+"""Explicitly configure desktop accessibility and Bash/TUI integration."""
 
 import argparse
 import os
@@ -33,7 +33,7 @@ def open_binary(path):
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(description="Enable Hyprcorrect Bash shortcuts and configured TUI command launchers (backs up ~/.bashrc changes).")
+    parser = argparse.ArgumentParser(description="Enable Hyprcorrect desktop accessibility, Bash shortcuts and TUI launchers with reversible, managed changes.")
     parser.add_argument("--binary", type=Path, help="absolute path to the installed Hyprcorrect binary")
     args = parser.parse_args(argv)
     paths = [args.binary] if args.binary else candidates(Path.home())
@@ -44,17 +44,17 @@ def main(argv=None):
             continue
         except (OSError, ValueError) as error:
             parser.exit(1, f"hyprcorrect setup: {error}\n")
-        print("Enabling Bash integration and configured TUI command launchers. Existing shell settings are preserved.", flush=True)
+        print("Configuring desktop accessibility, supported app launchers, and Bash/TUI integration. Existing settings are backed up.", flush=True)
         # This descriptor remains open through exec. The native CLI resolves
         # its durable executable path and performs the bounded profile update.
         os.set_inheritable(fd, True)
         try:
-            os.execv(f"/proc/self/fd/{fd}", [str(path), "input", "install", "bash"])
+            os.execv(f"/proc/self/fd/{fd}", [str(path), "setup"])
         except OSError as error:
             parser.exit(1, f"hyprcorrect setup: could not start Hyprcorrect: {error.strerror}\n")
         finally:
             os.close(fd)
-    parser.exit(1, "hyprcorrect setup: install a Hyprcorrect build with shell integration first, or pass --binary /absolute/path/to/hyprcorrect\n")
+    parser.exit(1, "hyprcorrect setup: install a Hyprcorrect build with desktop and shell setup support first, or pass --binary /absolute/path/to/hyprcorrect\n")
 
 
 if __name__ == "__main__":

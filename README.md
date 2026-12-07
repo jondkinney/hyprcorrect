@@ -83,10 +83,18 @@ commit they have reviewed and use Cargo's lockfile for local builds.
 
 On **Linux** you also need the runtime dependencies the AUR packages
 declare: `hyprland`, `libxkbcommon`, `libsecret`, `dbus`, `wayland`,
-`libglvnd`, `fontconfig`, `freetype2`. Linux direct text access optionally uses
-`at-spi2-core`; unavailable or unsupported fields cannot be corrected.
+`libglvnd`, `fontconfig`, `freetype2`, `at-spi2-core`, and
+`gsettings-desktop-schemas`, and Python 3 for setup/TUI integration.
+Unavailable or unsupported fields cannot be corrected.
 The optional [Fcitx5 addon](native/fcitx5/README.md) adds input-method range
 replacement. It is built separately from Cargo and requires Fcitx5 5.1+.
+After installing on Linux, run `hyprcorrect setup` as your normal desktop user.
+It enables desktop accessibility and Bash/TUI integration; use
+`hyprcorrect setup --shell zsh` for Zsh. Log out and back in for session settings,
+and fully quit/reopen affected apps for their new launcher flags. See
+[desktop accessibility setup](docs/desktop-setup.md) for supported launchers,
+repair, and removal.
+
 On **macOS** there are
 no extra runtime dependencies — capture/emit/hotkey/tray are built
 against the system frameworks (Core Graphics, AppKit, Carbon) — just
@@ -123,12 +131,16 @@ omarchy plugin add https://github.com/jondkinney/hyprcorrect.git --enable
 ```
 
 The companion requires Hyprcorrect itself to be installed and the daemon to be
-running. `setup` enables the Bash shortcuts and configured TUI launchers by
+running. The explicit `setup` command runs `hyprcorrect setup`: it configures
+desktop accessibility and supported Chromium/Electron and Omarchy webapp
+launchers, then enables Bash shortcuts and configured TUI launchers by
 adding one managed block to `~/.bashrc`, using the installed binary's absolute
 path. It backs up changes,
 preserves your other settings and file permissions, and is safe to rerun.
-Open a new terminal afterward. It requires a Hyprcorrect build that supports
-`input install`; it does not install system packages or build the daemon.
+Open a new terminal afterward. Session accessibility settings require logging
+out and back in; affected apps must fully quit/reopen to use their launcher flags.
+It requires a Hyprcorrect build that supports the native `setup` command;
+it does not install system packages or build the daemon.
 For a custom binary, pass `setup --binary /absolute/path/to/hyprcorrect`.
 
 Remove only the bar companion without touching Hyprcorrect's config or binary with:
@@ -141,6 +153,8 @@ To also disable Bash integration in future shells, run
 `hyprcorrect input uninstall bash` before removing the binary. This removes
 only the managed block; backups, other shell settings and the shared agent
 launcher files remain intact. Other configured shells can still use them.
+`hyprcorrect desktop uninstall` separately restores desktop accessibility
+settings and launcher changes. Files edited since setup are left untouched.
 
 While the widget's bounded native bridge is attached, Hyprcorrect marks its
 StatusNotifier tray item passive so only the Quickshell icon is shown. If the
@@ -337,9 +351,10 @@ The Linux daemon forwards terminal shortcuts to the focused shell or agent.
 In other applications it reads the focused editable AT-SPI field in the active
 window's process, including multiline fields. The same accessible object remains
 open during correction/review; applying requires that exact field, its original
-text and caret to be focused again. Reviews expire after two minutes. Passwords,
+text and caret to be focused again. Reviews expire after two minutes. Fields
+identified as passwords, common all-mask values,
 read-only fields, existing selections, terminal screens, fields above 8192
-characters / 32 KiB, and unavailable accessibility interfaces are refused.
+reported text units / 32 KiB, and unavailable accessibility interfaces are refused.
 
 The writer first tries the optional Fcitx5 addon when its surrounding-text cache
 matches the live field and caret. Otherwise it uses AT-SPI range deletion and
@@ -352,11 +367,20 @@ something newer. It refuses before editing if it cannot preserve the clipboard.
 Every route checks the resulting text and caret; an unverified edit is reported
 and is never retried automatically through another writer.
 
-GTK 3, Qt 6 and Chromium Wayland fixtures cover cursor navigation, Unicode,
-multiline text, field identity, and formatting outside the corrected range.
-Chromium's paste route also preserves its native undo and input events.
+GTK 3/4, Qt Widgets/Quick, Chromium, Brave, Firefox, LibreOffice, Obsidian and
+Typora have automated fixtures. The [local compatibility audit](docs/compatibility-audit.md)
+lists the exact controls checked, additional desktop apps, and remaining gaps.
+Browser tests verify actual input events and retained formatting; Chromium also
+covers undo and clipboard restoration. Spreadsheet edits use verified paste
+so the corrected cell commits to the document. Writer and block editors expose
+individual paragraphs: the helper follows accessible caret links and retains
+the chosen paragraph's identity, preserving surrounding text. Unicode character
+and UTF-16 offsets are derived from the editor's reported text and length.
 Applications must expose usable accessibility text and caret information;
-Chromium/Electron may need `--force-renderer-accessibility`. Fcitx alone cannot
+`hyprcorrect desktop setup` adds `--force-renderer-accessibility` to supported
+Chromium/Electron launchers. `hyprcorrect desktop status` checks settings and
+detects launchers needing setup; rerun setup after installing or updating apps.
+Fcitx alone cannot
 guarantee a current caret: the GTK fixture reproduces a stale surrounding-text
 cache after cursor movement. See the [addon and test guide](native/fcitx5/README.md).
 
@@ -402,6 +426,12 @@ membership. Normal accessible Docker contexts keep their existing behavior.
 - **Behavior** — start at login, review mode and word definitions. Legacy
   backspace/typing delay controls are shown only on macOS. Linux input adapters
   replace actual editor ranges and do not use those timing settings.
+- **Accessibility** (Linux) — check desktop status, enable/repair accessibility,
+  run full setup with Bash or Zsh integration, or remove desktop changes.
+  Desktop setup, the selected shell's saved startup block, and TUI launchers
+  report their status separately; existing app/terminal sessions are not tested.
+  Actions run in the background with copyable results and apply immediately,
+  independently of Save/Cancel. See [desktop setup](docs/desktop-setup.md).
 - **Privacy** — app blocklist. The dropdown shows window classes
   reported by `hyprctl clients`, with icons and display names
   resolved from your `.desktop` registry; there's also a manual
@@ -489,7 +519,10 @@ private test daemon. It temporarily uses two unbound function-key chords.
 
 The [desktop backend test guide](native/fcitx5/README.md#automated-validation)
 also covers the real Fcitx frontend protocol (run in Linux CI), GTK/Qt input
-modules, and disposable Chromium input/textarea/contenteditable fixtures.
+modules, browser address-bar/input/textarea/contenteditable fixtures, Office
+documents, GTK/Qt widget families and additional real desktop applications.
+The reusable isolated Hyprland wrapper keeps test input and clipboard operations
+on a private display; native widget tests can use Xvfb.
 
 ## License
 

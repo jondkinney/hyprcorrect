@@ -9,6 +9,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Accessibility section in Linux Preferences with status, desktop setup/repair,
+  full Bash/Zsh setup and reversible desktop removal. Run the existing installer
+  in the background, show copyable results and restart guidance, and prevent
+  overlapping actions.
+  Report desktop, Bash/Zsh startup blocks and TUI launchers independently,
+  refresh after setup/removal, and distinguish saved configuration from live
+  app/terminal compatibility.
+
+- Explicit desktop accessibility setup alongside Bash/TUI installation. Enable
+  GTK/Qt session settings, maintain supported Chromium/Electron and Omarchy
+  webapp launcher flags, and provide status, repair and reversible uninstall.
+  Preserve user options and backups, refresh generated package overrides on
+  reruns, and test actual desktop launcher argument expansion in an isolated session.
+
+- Local compatibility audit and reusable isolated Hyprland/Xvfb fixtures for
+  GTK 3/4, Qt Widgets/Quick, Chromium/Brave/Firefox, LibreOffice, Obsidian,
+  Typora and additional installed desktop application controls.
+- Actual Quickshell input fixtures with independent QML text/caret readback,
+  plus documentation of the upstream accessibility initialization fix needed
+  for Blip and other inputs hosted by affected Quickshell versions.
+- Isolated Slack runtime correction tests and documentation of its required
+  accessibility startup flag, with independent DOM text/caret/event readback.
 - General external-editor TUI bridge with shared built-in profiles for Codex,
   Claude Code, both Kimi handoffs, OpenCode, Pi and Crush. User TOML profiles,
   `input run`, `input profiles` and `htui` allow extension without rebuilding.

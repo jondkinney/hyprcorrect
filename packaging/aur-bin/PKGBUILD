@@ -9,6 +9,9 @@ url="https://github.com/jondkinney/hyprcorrect"
 license=('MIT' 'Apache-2.0')
 options=(!debug)
 depends=(
+    'at-spi2-core'
+    'gsettings-desktop-schemas'
+    'python'
     'dbus'
     'fontconfig'
     'freetype2'
@@ -21,7 +24,6 @@ depends=(
 optdepends=(
     'gnome-keyring: persistent LLM credential storage (or another Secret Service provider)'
     'polkit: authenticate explicit Docker actions when the system socket is restricted'
-    'at-spi2-core: direct editing of supported desktop text fields'
 )
 provides=("$_pkgname=$pkgver")
 conflicts=("$_pkgname" "$_pkgname-git")

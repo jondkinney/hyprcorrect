@@ -11,6 +11,8 @@ pub mod buffer;
 pub mod chord;
 pub mod config;
 pub mod definitions;
+#[cfg(target_os = "linux")]
+pub mod desktop_setup;
 mod http;
 pub mod input;
 pub mod languagetool;
@@ -20,6 +22,8 @@ pub mod replace;
 pub mod runtime;
 pub mod secrets;
 pub mod secure_fs;
+#[cfg(target_os = "linux")]
+pub mod setup_status;
 #[cfg(unix)]
 pub mod shell_setup;
 #[cfg(target_os = "linux")]

@@ -76,6 +76,17 @@ pub fn output(
     let stderr = stderr
         .join()
         .map_err(|_| io::Error::other("stderr reader panicked"))??;
+    // A short-lived child may exit before the loop observes its overflow
+    // notification. Joining the readers guarantees both have now reported;
+    // never turn truncated installer output into an apparent success.
+    if failure.is_none()
+        && let Ok(stream) = overflow_rx.try_recv()
+    {
+        failure = Some(match stream {
+            Stream::Stdout => format!("child stdout exceeded its {stdout_limit}-byte limit"),
+            Stream::Stderr => format!("child stderr exceeded its {stderr_limit}-byte limit"),
+        });
+    }
     if let Some(failure) = failure {
         return Err(io::Error::new(io::ErrorKind::InvalidData, failure));
     }
