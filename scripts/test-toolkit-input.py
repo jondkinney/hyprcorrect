@@ -41,7 +41,7 @@ def main(toolkit):
         os.environ.update(DBUS_SESSION_BUS_ADDRESS=address, AT_SPI_BUS_ADDRESS=address)
         os.environ.pop("NO_AT_BRIDGE", None)
         with open(Path(directory) / "fcitx.log", "w+") as log:
-            server = subprocess.Popen(["/usr/bin/fcitx5", "--disable=all", "--enable=keyboard,dbus,dbusfrontend,hyprcorrect", "-k"],
+            server = subprocess.Popen(["/usr/bin/fcitx5", "--disable=all", "--enable=keyboard,dbus,dbusfrontend,hyprcorrect", "--keep"],
                                       stdout=log, stderr=log)
             registry_path = next(p for p in ("/usr/lib/at-spi2-registryd", "/usr/libexec/at-spi2-registryd") if Path(p).is_file())
             registry = subprocess.Popen([registry_path], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
