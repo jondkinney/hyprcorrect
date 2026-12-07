@@ -124,11 +124,14 @@ mod tests {
     fn accepts_exact_limit_and_kills_nonterminating_overflow() {
         const LIMIT: usize = 16 * 1024;
         let exact_script = format!("import os; os.write(1, b'x' * {LIMIT})");
+        // The deadline is not under test here, so leave room for a cold
+        // start: macOS's /usr/bin/python3 is a launcher stub whose first run
+        // on a fresh machine can take several seconds.
         let exact = output(
             Command::new("/usr/bin/python3")
                 .args(["-c", &exact_script])
                 .stdin(Stdio::null()),
-            Duration::from_secs(3),
+            Duration::from_secs(60),
             LIMIT,
             LIMIT,
         )
