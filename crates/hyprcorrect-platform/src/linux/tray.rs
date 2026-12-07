@@ -84,7 +84,14 @@ pub fn start(
         active_icon,
         paused_icon,
     };
-    let inner = tray.spawn().map_err(|e| TrayError::Ksni(e.to_string()))?;
+    // The tray host (the desktop shell's StatusNotifierWatcher) may start
+    // after this daemon does, as it can at login. Wait for it instead of
+    // failing: the icon registers when a host appears, and again each time
+    // one restarts.
+    let inner = tray
+        .assume_sni_available(true)
+        .spawn()
+        .map_err(|e| TrayError::Ksni(e.to_string()))?;
     Ok((TrayHandle { inner }, events_rx))
 }
 
