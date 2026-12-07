@@ -153,11 +153,28 @@ def executable(name):
                 continue
             # Retain the checked executable through exec, including scripts.
             os.set_inheritable(descriptor, True)
-            return path, descriptor
+            # Run it under the name it was found by, not the resolved file:
+            # multi-call binaries (mise shims and command wrappers) dispatch on argv[0].
+            return path, descriptor, candidate
         except BaseException:
             os.close(descriptor)
             raise
     raise ValueError(f"{name} is not installed")
+
+
+def without_launchers(env):
+    """Hide our launchers from the app and everything it starts.
+
+    A wrapper in front of the real CLI (such as a mise command wrapper) looks the
+    CLI up again by name. If it found our launcher it would start a second bridge
+    inside this one instead of reaching the CLI.
+    """
+    launcher_dir = env.get("HYPRCORRECT_LAUNCHER_DIR", "")
+    if launcher_dir and "PATH" in env:
+        launcher_dir = os.path.realpath(launcher_dir)
+        env["PATH"] = os.pathsep.join(entry for entry in env["PATH"].split(os.pathsep)
+                                      if os.path.realpath(entry or os.curdir) != launcher_dir)
+    return env
 
 
 def original_editor(file):
@@ -167,7 +184,7 @@ def original_editor(file):
     command = shlex.split(raw) if raw else ["/usr/bin/vi"]
     if not command:
         raise ValueError("no editor configured")
-    path, descriptor = executable(command[0])
+    _, descriptor, invoked = executable(command[0])
     env = dict(os.environ)
     env["VISUAL"] = raw
     env["EDITOR"] = raw
@@ -177,7 +194,7 @@ def original_editor(file):
     for variable in variables.split(","):
         env[variable] = raw
     try:
-        return subprocess.call([path, *command[1:], file], executable=f"/proc/self/fd/{descriptor}",
+        return subprocess.call([invoked, *command[1:], file], executable=f"/proc/self/fd/{descriptor}",
                                pass_fds=(descriptor,), env=env)
     finally:
         os.close(descriptor)
@@ -260,7 +277,7 @@ except (OSError, ValueError):
 
 def refresh_editors(binary):
     """Migrate only recognized, private launchers for this installation."""
-    binary, checked = executable(binary)
+    binary, checked, _ = executable(binary)
     os.close(checked)
     runtime = os.environ.get("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}")
     try:
@@ -377,7 +394,7 @@ class Session:
         # Keep one pathname for the TUI's lifetime, but select the installed
         # native build on each invocation. The original inode is only a fallback
         # if the installation is removed while this TUI is still running.
-        installed, self.binary_fd = executable(binary)
+        installed, self.binary_fd, _ = executable(binary)
         native = f"/proc/{os.getpid()}/fd/{self.binary_fd}"
         descriptor = os.open("editor", os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
                              0o700, dir_fd=self.directory)
@@ -475,11 +492,12 @@ def parse_profile(raw):
 
 
 def passthrough(command, args):
-    # Preserve descriptors, environment, arguments, exit status and signals for
-    # pipes, disabled profiles and removed launchers. No PTY/editor override.
-    path, descriptor = executable(command)
+    # Preserve descriptors, environment (less our launchers), arguments, exit
+    # status and signals for pipes, disabled profiles and removed launchers.
+    # No PTY/editor override.
+    _, descriptor, invoked = executable(command)
     try:
-        os.execv(f"/proc/self/fd/{descriptor}", [path, *args])
+        os.execve(f"/proc/self/fd/{descriptor}", [invoked, *args], without_launchers(dict(os.environ)))
     finally:
         os.close(descriptor)
 
@@ -552,21 +570,21 @@ def open_editor(master, profile):
 def launch(binary, profile, args):
     if not os.isatty(0) or not os.isatty(1):
         raise ValueError("TUI integration requires an interactive terminal")
-    path, app_fd = executable(profile["command"])
+    _, app_fd, invoked = executable(profile["command"])
     with os.fdopen(app_fd, "rb", buffering=0):
         session = Session()
         try:
             master, slave = os.openpty()
             with os.fdopen(master, "rb", buffering=0), os.fdopen(slave, "rb", buffering=0) as slave_file:
-                return run_session(binary, profile, args, path, app_fd, session, master, slave_file)
+                return run_session(binary, profile, args, invoked, app_fd, session, master, slave_file)
         finally:
             session.close()
 
 
-def run_session(binary, profile, args, path, app_fd, session, master, slave):
+def run_session(binary, profile, args, invoked, app_fd, session, master, slave):
     saved = termios.tcgetattr(0)
     fcntl.ioctl(slave.fileno(), termios.TIOCSWINSZ, fcntl.ioctl(0, termios.TIOCGWINSZ, b"\0" * 8))
-    env = dict(os.environ)
+    env = without_launchers(dict(os.environ))
     bridge_editor, native = session.editor_command(binary)
     original = next((env[v] for v in profile["editor_env"] if env.get(v)), "")
     if (original in (env.get("HYPRCORRECT_BRIDGE_EDITOR"), shlex.quote(binary) + " input agent-editor")
@@ -584,7 +602,7 @@ def run_session(binary, profile, args, path, app_fd, session, master, slave):
         os.setsid()
         fcntl.ioctl(0, termios.TIOCSCTTY, 0)
 
-    child = subprocess.Popen([path, *args], executable=f"/proc/self/fd/{app_fd}", pass_fds=(app_fd,),
+    child = subprocess.Popen([invoked, *args], executable=f"/proc/self/fd/{app_fd}", pass_fds=(app_fd,),
                              stdin=slave, stdout=slave, stderr=slave, env=env, preexec_fn=child_setup)
     slave.close()
     os.set_blocking(master, False)
