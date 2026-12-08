@@ -19,6 +19,10 @@ jq -e '.schemaVersion == 1
   and .barWidget.allowMultiple == false' "$manifest" >/dev/null
 
 rg -q 'visible: hyprcorrect\.connected' "$widget"
+# The bar icon declares its own size. Sized from the picture it loads, with
+# sourceSize taken from that width, it doubled on every reload until Qt would
+# not allocate it, and the icon went blank.
+rg -q -U 'iconComponent: Component \{[^}]*Image \{\s*width: ' "$widget"
 rg -q 'textFormat: Text\.PlainText' "$widget"
 rg -q 'stdout: SplitParser' "$service"
 rg -q 'line\.length > 8192' "$plugin_dir/packaging/omarchy/CompanionSanitizer.js"
