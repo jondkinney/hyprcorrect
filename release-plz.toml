@@ -28,3 +28,13 @@ changelog_path = "CHANGELOG.md"
 # Aggregate every workspace crate's commits into this crate's CHANGELOG
 # so a fix touching only a sibling library still shows up here.
 changelog_include = ["hyprcorrect-core", "hyprcorrect-platform", "hyprcorrect-ui"]
+
+[[package]]
+name = "hyprcorrect-ui"
+# The published 0.6.0 names `zip::read::ZipFile` without the type parameter
+# it has in zip 2.6, and a build without a lockfile resolves zip 2.6. So
+# cargo-semver-checks cannot build 0.6.0 as its baseline, and the release
+# PR job fails before it gets to the version bump. Skip the check for this
+# crate while 0.6.0 is the baseline. 0.7.0 builds against both, so this
+# entry can go once 0.7.0 is published.
+semver_check = false
