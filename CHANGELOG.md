@@ -7,6 +7,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.7.0](https://github.com/jondkinney/hyprcorrect/compare/v0.6.0...v0.7.0) - 2026-12-08
+
+### Added
+
+- *(setup)* add desktop accessibility setup with status, repair, and removal
+- *(input)* replace Linux typing history with live editor transactions
+
+### Fixed
+
+- *(agent)* run wrapped CLIs under their own name, and hide our launchers from them
+- *(accessibility)* correct text in more desktop apps and nested editors
+- *(bridge)* refresh native review launchers across upgrades
+- *(ci)* repair three checks that the lint failure had been hiding
+- *(secrets)* persist Linux credentials in Secret Service
+- *(tray)* keep running when the tray host starts after the daemon
+- *(fcitx)* avoid oversized runtime pools in bounded input helpers
+- *(ngrams)* build against every zip 2.x
+- *(review)* align paired words using measured glyph positions
+- *(docker)* authenticate explicit LanguageTool actions
+
+### Other
+
+- *(lint)* simplify three expressions that Rust 1.95 clippy rejects
+
 ### Added
 
 - Accessibility section in Linux Preferences with status, desktop setup/repair,
