@@ -292,7 +292,7 @@ fn extract_zip(file: &mut File, dest: &Path, cancel: &AtomicBool) -> Result<(), 
         let entry = archive
             .by_index(i)
             .map_err(|e| format!("archive entry {i}: {e}"))?;
-        let rel = safe_archive_path(&entry, i)?;
+        let rel = safe_archive_path(entry.name(), entry.unix_mode(), entry.enclosed_name(), i)?;
         if !paths.insert(rel) {
             return Err(format!("archive contains a duplicate path at entry {i}").into());
         }
@@ -308,7 +308,7 @@ fn extract_zip(file: &mut File, dest: &Path, cancel: &AtomicBool) -> Result<(), 
         let entry = archive
             .by_index(i)
             .map_err(|e| format!("archive entry {i}: {e}"))?;
-        let rel = safe_archive_path(&entry, i)?;
+        let rel = safe_archive_path(entry.name(), entry.unix_mode(), entry.enclosed_name(), i)?;
         let out = dest.join(rel);
         if entry.is_dir() {
             secure_fs::ensure_private_directory(&out, true)
@@ -334,19 +334,27 @@ fn extract_zip(file: &mut File, dest: &Path, cancel: &AtomicBool) -> Result<(), 
     Ok(())
 }
 
-fn safe_archive_path(entry: &zip::read::ZipFile<'_>, index: usize) -> Result<PathBuf, DlError> {
-    if entry.name().len() > 4096 {
+/// Check one archive entry's path, from its name, Unix mode, and enclosed
+/// path.
+///
+/// These come in as plain values, not as the `zip` entry they were read from.
+/// `ZipFile` has no type parameter in zip 2.4 and one in zip 2.6, and both
+/// satisfy this workspace's `zip = "2"`, so naming the type builds against
+/// only one of them. A build without the lockfile (`cargo install` without
+/// `--locked`, or a semver check) resolves the newest.
+fn safe_archive_path(
+    name: &str,
+    unix_mode: Option<u32>,
+    enclosed: Option<PathBuf>,
+    index: usize,
+) -> Result<PathBuf, DlError> {
+    if name.len() > 4096 {
         return Err(format!("archive entry {index} has an oversized name").into());
     }
-    if entry
-        .unix_mode()
-        .is_some_and(|mode| mode & 0o170000 == 0o120000)
-    {
+    if unix_mode.is_some_and(|mode| mode & 0o170000 == 0o120000) {
         return Err(format!("archive entry {index} is a symbolic link").into());
     }
-    let rel = entry
-        .enclosed_name()
-        .ok_or_else(|| format!("archive entry {index} has an unsafe path"))?;
+    let rel = enclosed.ok_or_else(|| format!("archive entry {index} has an unsafe path"))?;
     let mut components = rel.components();
     if !matches!(components.next(), Some(std::path::Component::Normal(name)) if name == "en")
         || components.any(|component| !matches!(component, std::path::Component::Normal(_)))
