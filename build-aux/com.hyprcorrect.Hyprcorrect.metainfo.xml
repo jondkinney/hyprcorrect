@@ -34,6 +34,81 @@
        Version history section on the listing page; the latest
        release is the only one strictly required. -->
   <releases>
+    <release version="0.7.0" date="2026-12-08">
+      <description>
+        <p>Added:</p>
+        <ul>
+          <li>add desktop accessibility setup with status, repair, and removal</li>
+          <li>replace Linux typing history with live editor transactions</li>
+        </ul>
+        <p>Fixed:</p>
+        <ul>
+          <li>run wrapped CLIs under their own name, and hide our launchers from them</li>
+          <li>correct text in more desktop apps and nested editors</li>
+          <li>refresh native review launchers across upgrades</li>
+          <li>repair three checks that the lint failure had been hiding</li>
+          <li>persist Linux credentials in Secret Service</li>
+          <li>keep running when the tray host starts after the daemon</li>
+          <li>avoid oversized runtime pools in bounded input helpers</li>
+          <li>build against every zip 2.x</li>
+          <li>align paired words using measured glyph positions</li>
+          <li>authenticate explicit LanguageTool actions</li>
+        </ul>
+        <p>Other:</p>
+        <ul>
+          <li>simplify three expressions that Rust 1.95 clippy rejects</li>
+        </ul>
+        <p>Added:</p>
+        <ul>
+          <li>Accessibility section in Linux Preferences with status, desktop setup/repair,</li>
+          <li>Explicit desktop accessibility setup alongside Bash/TUI installation. Enable</li>
+          <li>Local compatibility audit and reusable isolated Hyprland/Xvfb fixtures for</li>
+          <li>Actual Quickshell input fixtures with independent QML text/caret readback,</li>
+          <li>Isolated Slack runtime correction tests and documentation of its required</li>
+          <li>General external-editor TUI bridge with shared built-in profiles for Codex,</li>
+          <li>Profile-derived automatic launchers, multi-key editor handoffs and recovery,</li>
+          <li>Optional Fcitx5 native addon for on-demand surrounding-text replacement,</li>
+          <li>Multiline AT-SPI range edits and verified selection/paste for Text-only</li>
+          <li>Automated Fcitx protocol tests in Linux CI, real GTK/Qt input-module fixtures,</li>
+          <li>Shell setup installs automatic Codex/Claude/Kimi launchers for terminal</li>
+          <li>On-demand Linux draft correction for Codex, Claude Code and Kimi via private</li>
+          <li>Single-chord Ctrl+Alt+F/G terminal widgets and forwarding of the desktop</li>
+          <li>Omarchy `setup` entry point and `input install/uninstall bash|zsh` for backed-up,</li>
+          <li>Direct Bash/Zsh input correction using the shell&#x27;s actual text and cursor.</li>
+          <li>Optional Linux AT-SPI correction and review for focused editable fields.</li>
+        </ul>
+        <p>Fixed:</p>
+        <ul>
+          <li>Verify a connection to the actual accessibility bus during desktop status</li>
+          <li>Correct text beside embedded images, including Slack&#x27;s emoji images, without</li>
+          <li>Traverse deeply nested web editors: X&#x27;s composer is over 40 accessibility</li>
+          <li>Select and retain the active accessible window before finding its editor.</li>
+          <li>Activate lazy accessibility bridges on demand and wait for their focused</li>
+          <li>Handle GTK 4 editable states, focused Qt containers, explicit insertion-caret</li>
+          <li>Decode Gecko&#x27;s Unicode accessibility padding and use verified paste for its</li>
+          <li>Follow actual accessibility caret links into block editors, retaining both</li>
+          <li>Accept LibreOffice Writer&#x27;s focused editable paragraphs without requiring</li>
+          <li>Report unavailable desktop text access without claiming the field itself is</li>
+          <li>Keep the Fcitx D-Bus helper within its memory limit on larger machines by</li>
+          <li>Refresh existing terminal bridge launchers so reviews use the installed build</li>
+          <li>Align review cards with shared padding and measured glyph positions in both</li>
+          <li>Persist Linux LLM credentials through Secret Service instead of the volatile</li>
+          <li>Recognize restricted local Docker sockets and authenticate explicit</li>
+          <li>Avoid rendering a stale review layout while closing after an edit removes</li>
+          <li>Remove Linux typed-history correction and counted backspace replacement.</li>
+          <li>Retain only modifier state and explicit shortcut recording on Linux, remove</li>
+          <li>Show complete bar-menu shortcuts with the same modifier glyphs and Super logo</li>
+          <li>Float and center Review/Escalate windows on Lua-configured Hyprland, restoring</li>
+          <li>Route terminal Review and Escalate through the actual shell/agent draft,</li>
+          <li>Allow Escalate to start a review from the prompt and isolate terminal reviews</li>
+          <li>Remove launch argument filtering so `codex --yolo`, resumed sessions and</li>
+          <li>Publish daemon controls only after signal handlers are ready, preventing an</li>
+          <li>Cancel stale replacements after cursor movement, clicks, queued input or edits</li>
+          <li>Replace only the requested word; remove nearby-word guesses, End-based</li>
+          <li>Refuse synthetic deletion while trigger modifiers remain held.</li>
+        </ul>
+      </description>
+    </release>
     <release version="0.6.0" date="2026-08-29">
       <description>
         <p>Fixed:</p>
