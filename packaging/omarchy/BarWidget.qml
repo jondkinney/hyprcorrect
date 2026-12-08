@@ -55,7 +55,14 @@ BarWidget {
     }
 
     iconComponent: Component {
+      // A declared size. The bar keeps an Image's own dimensions and scales
+      // what it painted to the icon size. With none, the width came from the
+      // loaded picture and sourceSize from the width, so each reload (a
+      // display scale change is one) doubled the picture until Qt refused to
+      // allocate it, and the icon went blank until the shell restarted.
       Image {
+        width: Style.bar.iconCanvas || Style.space(16)
+        height: width
         source: Qt.resolvedUrl("../../assets/icons/hicolor/scalable/apps/hyprcorrect.svg")
         sourceSize.width: width * 2
         sourceSize.height: height * 2
