@@ -34,6 +34,15 @@
        Version history section on the listing page; the latest
        release is the only one strictly required. -->
   <releases>
+    <release version="0.7.1" date="2026-12-17">
+      <description>
+        <p>Fixed:</p>
+        <ul>
+          <li>accept launchers that other tools edited after setup</li>
+          <li>load app icons that a theme ships as symlinks</li>
+        </ul>
+      </description>
+    </release>
     <release version="0.7.0" date="2026-12-08">
       <description>
         <p>Added:</p>
