@@ -101,12 +101,23 @@ records its intent before changing the destination, so a rerun can recover from
 an interrupted write. Setups are serialized with a nonblocking file lock.
 
 Uninstall restores original user files, removes generated overrides/environment
-files, and restores the prior toolkit preference if setup changed it. Files
-edited afterward are left untouched and reported; their backup entries remain
-available. Restore the corresponding recorded installed contents if you want
-uninstall to restore that file automatically. Do not delete the journal while
-you still want to undo managed changes. It can contain private launcher arguments
-and is stored with mode 0600 inside an owner-only directory.
+files, and restores the prior toolkit preference if setup changed it.
+
+Other tools edit launchers too: Omarchy migrations add `StartupWMClass` to web
+apps, and `xdg-settings` rewrites a browser's local entry when it becomes the
+default. A launcher edited after setup is never overwritten. While it still has
+the accessibility flag, setup accepts it as it is, and uninstall removes only
+the lines setup wrote and keeps the other edit. A generated override edited this
+way becomes the user's own file: it stops following package updates and stays
+after uninstall, without the flag. A flag inside a command someone else rewrote
+is theirs and stays. An edited launcher that lost the flag, or an edited session
+file, is reported and left untouched; add the flag back or delete the file, then
+rerun setup. A deleted launcher is forgotten, and a deleted session file is
+written again.
+
+Do not delete the journal while you still want to undo managed changes. It can
+contain private launcher arguments and is stored with mode 0600 inside an
+owner-only directory.
 
 `hyprcorrect input uninstall bash` (or `zsh`) separately removes shell integration.
 Uninstalling the bar companion does not remove either integration automatically.
@@ -127,8 +138,9 @@ D-Bus session. GIO launches only an owned argument-recording fixture to verify
 desktop quoting, field-code expansion and webapp argument ordering. It checks
 native combined setup, reruns, package refresh, persistent settings, an advertised
 but unreachable accessibility socket (text and JSON status), and exact
-uninstall. Unit tests cover user edits, hidden overrides, nested desktop IDs,
-interrupted writes, symlinks/FIFOs, file limits, permissions and concurrent setup.
+uninstall. Unit tests cover user edits, edits by other tools, deleted files,
+hidden overrides, nested desktop IDs, interrupted writes, symlinks/FIFOs, file
+limits, permissions and concurrent setup.
 
 Source files are capped at 64 KiB and read through no-follow, validated regular
 file descriptors. Catalogue traversal stops at 8192 entries, 32 system roots per

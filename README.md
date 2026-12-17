@@ -154,7 +154,8 @@ To also disable Bash integration in future shells, run
 only the managed block; backups, other shell settings and the shared agent
 launcher files remain intact. Other configured shells can still use them.
 `hyprcorrect desktop uninstall` separately restores desktop accessibility
-settings and launcher changes. Files edited since setup are left untouched.
+settings and launcher changes. Launchers edited since setup keep those edits;
+only the flag setup added is removed.
 
 While the widget's bounded native bridge is attached, Hyprcorrect marks its
 StatusNotifier tray item passive so only the Quickshell icon is shown. If the
