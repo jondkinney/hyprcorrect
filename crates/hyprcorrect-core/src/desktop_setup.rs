@@ -175,6 +175,25 @@ pub struct Report {
     pub problems: Vec<String>,
 }
 
+/// How `Installer::rebase` settled a destination that changed behind the journal.
+enum Drift {
+    /// The entry stays as the later steps expect it: unchanged, a deleted
+    /// session file to write again, or an edit left for `publish` to refuse.
+    None,
+    /// The journal now describes the edited launcher and how to undo our part.
+    Adopted,
+    /// The entry is gone: the edited launcher holds nothing provably ours.
+    Released,
+    /// The entry is gone: the user deleted the launcher.
+    Deleted,
+}
+
+impl Drift {
+    fn dropped(&self) -> bool {
+        matches!(self, Self::Released | Self::Deleted)
+    }
+}
+
 /// The production implementation uses bounded, fixed-argument gsettings calls.
 /// Tests use a private setting store, never the user's desktop preferences.
 pub trait Settings {
@@ -311,6 +330,84 @@ impl Installer {
         self.publish(index)
     }
 
+    /// Bring the journal back in line with a destination that changed behind
+    /// it, without writing to that destination. Other tools rewrite launchers
+    /// too (Omarchy migrations, xdg-settings), and a journal that only accepts
+    /// its own bytes refuses those files on every later run.
+    fn rebase(&mut self, index: usize) -> io::Result<Drift> {
+        let entry = &self.state.files[index];
+        let launcher = matches!(entry.target, Target::Application(_) | Target::Autostart(_));
+        let path = self.paths.target(&entry.target)?;
+        let actual = secure_fs::read_limited(&path, FILE_LIMIT)?
+            .as_ref()
+            .map(Content::from_snapshot)
+            .transpose()?;
+        if actual == entry.installed || (entry.pending && actual == entry.previous) {
+            return Ok(Drift::None);
+        }
+        let Some(actual) = actual else {
+            // Deleted. A launcher is the user's to remove, so forget it. A
+            // session file is ours to put back, over the backup it replaced.
+            if launcher {
+                self.state.files.remove(index);
+            } else {
+                let entry = &mut self.state.files[index];
+                entry.installed = None;
+                entry.pending = false;
+                entry.previous = None;
+            }
+            self.save()?;
+            return Ok(if launcher {
+                Drift::Deleted
+            } else {
+                Drift::None
+            });
+        };
+        // An edit that dropped the flag is a decision: publish reports it.
+        if !launcher
+            || patch_desktop(&actual.text).ok().flatten().as_deref() != Some(actual.text.as_str())
+        {
+            return Ok(Drift::None);
+        }
+        // The new backup is the edited file without the lines setup wrote, so
+        // undo removes our flag and keeps the other edit. A generated override
+        // that someone edited is the user's file from here on.
+        let written = written(
+            entry.original.as_ref().map(|c| c.text.as_str()),
+            entry.installed.as_ref().map_or("", |c| c.text.as_str()),
+        );
+        let original = actual
+            .text
+            .split('\n')
+            .map(|line| {
+                written
+                    .iter()
+                    .find(|(new, _)| *new == line)
+                    .map_or(line, |(_, old)| old.as_str())
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        if original == actual.text
+            || patch_desktop(&original).ok().flatten().as_deref() != Some(actual.text.as_str())
+        {
+            // Nothing in it is provably ours: the file, flag included, is the
+            // user's, like any launcher that already had the flag.
+            self.state.files.remove(index);
+            self.save()?;
+            return Ok(Drift::Released);
+        }
+        let entry = &mut self.state.files[index];
+        entry.original = Some(Content {
+            text: original,
+            mode: actual.mode,
+        });
+        entry.installed = Some(actual);
+        entry.pending = false;
+        entry.previous = None;
+        self.save()?;
+        Ok(Drift::Adopted)
+    }
+
     fn restore(&mut self, index: usize) -> io::Result<bool> {
         // Finish a interrupted publication first, so there is only one
         // recoverable destination revision at every step of uninstall.
@@ -330,10 +427,28 @@ impl Installer {
         let mut report = Report::default();
         // Check the setting service before writing any new configuration.
         let was_enabled = settings.get()?;
-        for i in 0..self.state.files.len() {
-            if let Err(error) = self.publish(i) {
-                report.problems.push(error.to_string());
+        let mut kept = 0;
+        let mut i = 0;
+        while i < self.state.files.len() {
+            match self.rebase(i) {
+                Ok(drift) => {
+                    kept += usize::from(matches!(drift, Drift::Adopted | Drift::Released));
+                    if drift.dropped() {
+                        // The next entry moved into this slot.
+                        continue;
+                    }
+                    if let Err(error) = self.publish(i) {
+                        report.problems.push(error.to_string());
+                    }
+                }
+                Err(error) => report.problems.push(error.to_string()),
             }
+            i += 1;
+        }
+        if kept != 0 {
+            report.notes.push(format!(
+                "Kept {kept} launcher(s) edited since setup as they are; they already have the accessibility flag."
+            ));
         }
         if !was_enabled {
             if self.state.toolkit_original.is_none() {
@@ -425,6 +540,9 @@ impl Installer {
                 }
             }
         }
+        // A launcher refused above is refused again while scanning the catalogue.
+        let mut seen = BTreeSet::new();
+        report.problems.retain(|p| seen.insert(p.clone()));
         report.managed = self.state.files.len();
         Ok(report)
     }
@@ -432,7 +550,14 @@ impl Installer {
     pub fn uninstall(&mut self, settings: &mut impl Settings) -> io::Result<Report> {
         let mut report = Report::default();
         for i in (0..self.state.files.len()).rev() {
-            match self.restore(i) {
+            let restored = self.rebase(i).and_then(|drift| {
+                if drift.dropped() {
+                    Ok(false)
+                } else {
+                    self.restore(i)
+                }
+            });
+            match restored {
                 Ok(changed) => report.changed += usize::from(changed),
                 Err(error) => report.problems.push(error.to_string()),
             }
@@ -875,6 +1000,39 @@ fn patch_exec(raw: &str) -> io::Result<Option<String>> {
     }
     let at = args[insertion].end;
     Ok(Some(format!("{} {FLAG}{}", &raw[..at], &raw[at..])))
+}
+
+/// The command `patch_exec` turned into `raw` by adding the flag, if it did.
+fn unpatch_exec(raw: &str) -> Option<String> {
+    let flag = format!(" {FLAG}");
+    let at = tokens(raw)
+        .ok()?
+        .iter()
+        .map(|t| t.end)
+        .find(|&end| raw[end..].starts_with(&flag))?;
+    let command = format!("{}{}", &raw[..at], &raw[at + flag.len()..]);
+    (patch_exec(&command).ok().flatten().as_deref() == Some(raw)).then_some(command)
+}
+
+/// The lines setup wrote into `installed`, each with the line it replaced. A
+/// generated override has no backup to compare with, but every flag in it sits
+/// where `patch_exec` puts one.
+fn written<'a>(original: Option<&str>, installed: &'a str) -> Vec<(&'a str, String)> {
+    let lines = installed.split('\n');
+    match original {
+        Some(original) if original.split('\n').count() == lines.clone().count() => lines
+            .zip(original.split('\n'))
+            .filter(|(new, old)| new != old)
+            .map(|(new, old)| (new, old.to_owned()))
+            .collect(),
+        Some(_) => vec![],
+        None => lines
+            .filter_map(|new| {
+                let command = unpatch_exec(new.strip_prefix("Exec=")?)?;
+                Some((new, format!("Exec={command}")))
+            })
+            .collect(),
+    }
 }
 
 /// None means an unrecognized/hidden launcher, not an inaccessible application.

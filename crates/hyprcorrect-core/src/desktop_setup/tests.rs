@@ -262,7 +262,7 @@ fn changed_user_files_are_never_overwritten_during_repair_or_uninstall() {
     let path = f.root.join("data/applications/slack.desktop");
     let edited = desktop("slack --my-new-option");
     fs::write(&path, &edited).unwrap();
-    assert!(!installer.setup(&mut setting).unwrap().problems.is_empty());
+    assert_eq!(installer.setup(&mut setting).unwrap().problems.len(), 1);
     assert_eq!(fs::read_to_string(&path).unwrap(), edited);
     assert!(
         !installer
@@ -482,4 +482,98 @@ fn state_cannot_redirect_restoration_or_accept_unsafe_permissions() {
     )
     .unwrap();
     assert!(Installer::open(f.paths.clone()).is_err());
+}
+
+#[test]
+fn launchers_edited_by_other_tools_keep_their_edits_and_undo_removes_only_our_flag() {
+    let webapp = desktop("omarchy-launch-webapp https://example.com/notes");
+    let class = "StartupWMClass=chrome-example.com__notes-Default\n";
+    let mime = "MimeType=x-scheme-handler/unknown;\n";
+    for repair_first in [true, false] {
+        let f = Fixture::new();
+        let source = f.write(
+            "system/applications/chromium.desktop",
+            &desktop("chromium %U"),
+        );
+        let notes = f.write("data/applications/Notes.desktop", &webapp);
+        let slack = f.write("data/applications/slack.desktop", &desktop("slack %U"));
+        let mut setting = Setting::default();
+        let mut installer = f.open();
+        installer.setup(&mut setting).unwrap();
+
+        // An Omarchy migration names the web app's window, xdg-settings
+        // rewrites our generated override, and the user extends a command.
+        let flagged = fs::read_to_string(&notes).unwrap() + class;
+        fs::write(&notes, &flagged).unwrap();
+        let chromium = f.root.join("data/applications/chromium.desktop");
+        let rewritten = fs::read_to_string(&chromium).unwrap() + mime;
+        fs::write(&chromium, &rewritten).unwrap();
+        fs::set_permissions(&chromium, fs::Permissions::from_mode(0o600)).unwrap();
+        let extended = desktop("slack --force-renderer-accessibility --extra %U");
+        fs::write(&slack, &extended).unwrap();
+
+        if repair_first {
+            assert!(!status(&f.paths, &mut setting).unwrap().problems.is_empty());
+            let report = installer.setup(&mut setting).unwrap();
+            assert!(report.problems.is_empty(), "{:?}", report.problems);
+            assert_eq!((report.changed, report.recognized), (0, 3));
+            assert!(report.notes.iter().any(|n| n.starts_with("Kept 3 ")));
+            assert!(status(&f.paths, &mut setting).unwrap().problems.is_empty());
+            // An edited override is the user's: a package update leaves it be.
+            fs::write(&source, desktop("chromium --package-update %U")).unwrap();
+            let report = installer.setup(&mut setting).unwrap();
+            assert!(report.problems.is_empty() && report.notes.is_empty());
+            assert_eq!(report.changed, 0);
+            for (path, text) in [(&notes, &flagged), (&chromium, &rewritten)] {
+                assert_eq!(&fs::read_to_string(path).unwrap(), text);
+            }
+        }
+        let undo = installer.uninstall(&mut setting).unwrap();
+        assert!(undo.problems.is_empty(), "{:?}", undo.problems);
+        assert!(installer.state.files.is_empty());
+        assert_eq!(
+            fs::read_to_string(&notes).unwrap(),
+            format!("{webapp}{class}")
+        );
+        assert_eq!(
+            fs::read_to_string(&chromium).unwrap(),
+            desktop("chromium %U") + mime
+        );
+        assert_eq!(
+            fs::metadata(&chromium).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        // The flag in a command someone else rewrote was never provably ours.
+        assert_eq!(fs::read_to_string(&slack).unwrap(), extended);
+    }
+}
+
+#[test]
+fn deleted_destinations_are_repaired_or_forgotten_instead_of_refused() {
+    let f = Fixture::new();
+    f.write("system/applications/slack.desktop", &desktop("slack"));
+    let notes = f.write(
+        "data/applications/Notes.desktop",
+        &desktop("omarchy-launch-webapp https://example.com/notes"),
+    );
+    let mut setting = Setting::default();
+    let mut installer = f.open();
+    installer.setup(&mut setting).unwrap();
+    let slack = f.root.join("data/applications/slack.desktop");
+    let environment = f
+        .root
+        .join("config/environment.d/90-hyprcorrect-accessibility.conf");
+    for path in [&notes, &slack, &environment] {
+        fs::remove_file(path).unwrap();
+    }
+    let report = installer.setup(&mut setting).unwrap();
+    assert!(report.problems.is_empty(), "{:?}", report.problems);
+    assert_eq!(fs::read_to_string(&environment).unwrap(), ENVIRONMENT);
+    assert!(fs::read_to_string(&slack).unwrap().contains(FLAG));
+    // A launcher the user removed stays removed, through undo as well.
+    fs::remove_file(&slack).unwrap();
+    let undo = installer.uninstall(&mut setting).unwrap();
+    assert!(undo.problems.is_empty(), "{:?}", undo.problems);
+    assert!(installer.state.files.is_empty());
+    assert!(!notes.exists() && !slack.exists() && !environment.exists());
 }
