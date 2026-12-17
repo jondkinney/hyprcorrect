@@ -376,8 +376,8 @@ fn resolve_icon_path(icon: &str, dirs: &[PathBuf]) -> Option<PathBuf> {
     }
     let themes = ["hicolor", "Adwaita", "breeze", "Papirus", "gnome", "Yaru"];
     let sizes = [
-        "scalable", "256x256", "128x128", "96x96", "64x64", "48x48", "256", "128", "64", "48",
-        "symbolic",
+        "scalable", "512x512", "256x256", "128x128", "96x96", "64x64", "48x48", "256", "128", "64",
+        "48", "symbolic",
     ];
     let exts = ["svg", "png"];
     for dir in dirs {
@@ -408,15 +408,23 @@ fn resolve_icon_path(icon: &str, dirs: &[PathBuf]) -> Option<PathBuf> {
 
 #[cfg(target_os = "linux")]
 fn load_icon(ctx: &egui::Context, path: &Path, cache_key: &str) -> Option<egui::TextureHandle> {
-    let bytes = hyprcorrect_core::secure_fs::read_limited_trusted(path, MAX_ICON_BYTES)
+    texture_from_rgba(ctx, cache_key, &icon_rgba(path)?, ICON_SIZE_PX)
+}
+
+/// Icon themes link names to files kept elsewhere: Omarchy links every app
+/// icon to the current theme's copy. Resolve the link first, so the bounded,
+/// owner-checked, no-follow read applies to the real file.
+#[cfg(target_os = "linux")]
+fn icon_rgba(path: &Path) -> Option<Vec<u8>> {
+    let path = path.canonicalize().ok()?;
+    let bytes = hyprcorrect_core::secure_fs::read_limited_trusted(&path, MAX_ICON_BYTES)
         .ok()??
         .bytes;
-    let rgba = match path.extension().and_then(|e| e.to_str()) {
+    match path.extension().and_then(|e| e.to_str()) {
         Some("svg") => rasterize_svg(&bytes, ICON_SIZE_PX),
         Some("png") => rasterize_png(&bytes, ICON_SIZE_PX),
         _ => None,
-    }?;
-    texture_from_rgba(ctx, cache_key, &rgba, ICON_SIZE_PX)
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -511,6 +519,34 @@ NoDisplay=false
         let text = "[Desktop Entry]\nName=Hidden\nNoDisplay=true\n";
         let entry = parse_desktop(text, Path::new("/x/hidden.desktop")).unwrap();
         assert!(entry.no_display);
+    }
+
+    #[test]
+    fn icons_load_through_theme_links_and_from_large_size_folders() {
+        let root = std::env::temp_dir()
+            .canonicalize()
+            .unwrap()
+            .join(format!("hc-icons-{}", std::process::id()));
+        let apps = root.join("icons/hicolor/scalable/apps");
+        let large = root.join("icons/hicolor/512x512/apps");
+        for dir in [&apps, &large, &root.join("theme")] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        let svg = r#"<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8"><rect width="8" height="8" fill="red"/></svg>"#;
+        std::fs::write(root.join("theme/foot.svg"), svg).unwrap();
+        std::os::unix::fs::symlink(root.join("theme/foot.svg"), apps.join("foot.svg")).unwrap();
+        image::RgbaImage::from_pixel(8, 8, image::Rgba([0, 0, 255, 255]))
+            .save(large.join("omacal.png"))
+            .unwrap();
+
+        let dirs = [root.join("icons")];
+        for name in ["foot", "omacal"] {
+            let path = resolve_icon_path(name, &dirs).unwrap();
+            let rgba = icon_rgba(&path).unwrap();
+            assert_eq!(rgba.len(), (ICON_SIZE_PX * ICON_SIZE_PX * 4) as usize);
+            assert!(rgba.chunks(4).any(|pixel| pixel[3] != 0));
+        }
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
